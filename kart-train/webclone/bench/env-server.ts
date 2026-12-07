@@ -8,8 +8,8 @@
 //        reward, done (0 run, 1 terminated, 2 truncated), outcome, episode progress m, episode steps, race ms
 //   'Q'               -> exit
 import { readFileSync, readSync, writeFileSync, writeSync } from "node:fs";
-import { KartEnv } from "./kartenv";
-import { RlEnv, OBS_DIM, N_ACTIONS, buildTrackInfo } from "./kartrl";
+import { KartEnv, type DualBoost } from "./kartenv";
+import { RlEnv, OBS_DIM, PRO_OBS_DIM, N_ACTIONS, buildTrackInfo } from "./kartrl";
 import { GhostRecorder } from "./ksv";
 import { encodeAction } from "./action-space";
 import { FINISH_OBS_DIM } from "./finish-context";
@@ -18,9 +18,15 @@ import { KsvReference } from "./ksv-reference";
 
 // kartArg: 0/absent = practice kart (original path); positive = ordinary kart's itemId from the CSV catalog.
 const [track, param, nArg, seedArg, mode, repeatArg, maxArg, officialArg, lapsArg, gaugeArg, flyingArg, wallArg, startSectionArg, kartArg, localWallArg, localStartArg, localEndArg, equalBranchesArg, wallSpeedArg, finishArg, driftGuardArg, miniBoostRewardArg, lowSpeedExceedRewardArg, reverseStartArg, shortcutRewardArg, shortcutPenaltyArg, shortcutPracticeArg, shortcutWallsArg, raceBoosterArg, raceSpeedArg, raceVersionArg, ksvReferenceArg, ksvTimeRewardArg, ksvRouteRewardArg, virtualWallsArg, kartBuildArg] = process.argv.slice(2);
-const finishAware = true, obsDim = FINISH_OBS_DIM;
+const proObs = process.env.KART_PRO_OBS === "1";
+const minRepressTicks = Math.max(0, Math.trunc(Number(process.env.KART_MIN_REPRESS_TICKS ?? 0)));
+const dualBoostEnv = process.env.KART_DUAL_BOOST as DualBoost | undefined;
+const dualBoost: DualBoost = dualBoostEnv === "keys" || dualBoostEnv === "assist" || dualBoostEnv === "auto"
+  ? dualBoostEnv : (minRepressTicks > 0 ? "keys" : "auto");
+const finishAware = true, obsDim = proObs ? PRO_OBS_DIM : FINISH_OBS_DIM;
 const N = Number(nArg ?? 8), repeat = Number(repeatArg ?? 2), maxSteps = Number(maxArg ?? 1000);
 const evalMode = mode === "eval";
+let trajectoryFile = evalMode ? process.env.KART_TRAJECTORY : undefined;
 let seed = (Number(seedArg ?? 1) * 2654435761) >>> 0;
 const rng = () => { seed = (seed + 0x6D2B79F5) >>> 0; let t = seed; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 
@@ -31,7 +37,7 @@ const shared = new KartEnv({ track: track!, trackId,
   kartItemId: Number(kartArg ?? 0), kartBuild: kartBuildArg || undefined, shortcutWalls: shortcutWallsArg === "1" && mode !== "eval",
   booster: raceBoosterArg === "1", speedGrade: Number(raceSpeedArg ?? 7), version: raceVersionArg || "国服",
   allowRouteSurfaces: (process.env.KART_EXPERIMENTAL_ROUTE_SURFACES ?? "").split(",").filter(Boolean), railConfig,
-  virtualWalls: virtualWallsArg || undefined });
+  virtualWalls: virtualWallsArg || undefined, dualBoost, minRepressTicks });
 const ksvReference = ksvReferenceArg
   ? new KsvReference(JSON.parse(readFileSync(ksvReferenceArg, "utf8")))
   : undefined;
@@ -47,7 +53,7 @@ if (equalBranches && !/(?:^|[\\/])village_I02-track\.1s$/i.test(track)) {
   throw new Error("Equal branch progress is currently enabled only for village_I02");
 }
 const info = buildTrackInfo(shared, equalBranches);
-const envs = Array.from({ length: N }, () => new RlEnv(shared, info,
+const envs = Array.from({ length: N }, (_, idx) => new RlEnv(shared, info,
     { repeat, maxSteps, officialProb: evalMode ? 1 : Number(officialArg ?? 0.25), rng, finishAware,
      gaugeReward: Number(gaugeArg ?? 0), flyingStart: flyingArg === "1", wallPenalty: wallArg === undefined ? undefined : Number(wallArg),
      startSection: Number(startSectionArg ?? -1) >= 0 ? Number(startSectionArg) : undefined,
@@ -56,7 +62,13 @@ const envs = Array.from({ length: N }, () => new RlEnv(shared, info,
       miniBoostReward: Number(miniBoostRewardArg ?? 0), lowSpeedExceedReward: Number(lowSpeedExceedRewardArg ?? 0),
       reverseStart: reverseStartArg === "1", shortcutReward: Number(shortcutRewardArg ?? 0),
       shortcutPenalty: Number(shortcutPenaltyArg ?? 0), shortcutPractice: Number(shortcutPracticeArg ?? 0),
-      ksvReference, ksvTimeReward, ksvRouteReward }));
+      ksvReference, ksvTimeReward, ksvRouteReward,
+      proObs,
+      timePenalty: evalMode ? 0 : Number(process.env.KART_TIME_PENALTY ?? 0),
+      kineticShaping: evalMode ? 0 : Number(process.env.KART_KINETIC_SHAPING ?? 0),
+      nitroShaping: evalMode ? 0 : Number(process.env.KART_NITRO_SHAPING ?? 0),
+      shapingGamma: Number(process.env.KART_SHAPING_GAMMA ?? 0.9992),
+      recordTrajectory: Boolean(trajectoryFile && idx === 0) }));
 
 function shortcutSummary(): string {
   const entries = new Map<number, number>(), choices = new Map<number, number>();
@@ -159,6 +171,48 @@ function startGhost(): void {
   ghost = new GhostRecorder(track!.replace(/-track\.1s$/, ""));
   ghost.capture(envs[0]!.env.v, 0);
 }
+function saveTrajectory(e: RlEnv, done: number): void {
+  if (!trajectoryFile || !done) return;
+  if (e.env.done !== "finished" && process.env.KART_TRAJECTORY_PARTIAL !== "1") {
+    trajectoryFile = undefined;
+    return;
+  }
+  const kartId = Number(kartArg ?? 0);
+  const region = raceVersionArg || "国服";
+  const speed = Number(raceSpeedArg ?? 7);
+  const personalNitro = raceBoosterArg !== "1";
+  const laps = Number(lapsArg ?? 2);
+  const doc = {
+    format: "kart-ai-live-trajectory-v1",
+    source: "training-model",
+    exportedAt: new Date().toISOString(),
+    timing: { tickMs: 16, repeat },
+    conversion: {
+      sourceConfiguration: {
+        track: trackId,
+        kart: kartId,
+        region,
+        speed,
+        resourceVersion: "p3553",
+        personalNitro,
+        startSlot: 0,
+      },
+    },
+    race: {
+      trackId,
+      kart: { itemId: kartId },
+      laps,
+      raceMs: e.raceMs,
+      ticks: e.recordedTicks.length,
+      state: e.env.done,
+      dualBoostAuto: shared.dualBoost === "auto",
+    },
+    ticks: e.recordedTicks,
+  };
+  writeFileSync(trajectoryFile, JSON.stringify(doc));
+  console.error(`RESULT trajectory saved: ${trajectoryFile} (${e.recordedTicks.length} ticks, ${(e.raceMs / 1000).toFixed(3)} s)`);
+  trajectoryFile = undefined;
+}
 function recordGhost(e: RlEnv, done: number): void {
   if (!ghostFile || !ghost) return;
   const elapsedMs = Math.max(0, e.env.now - e.env.startAt);
@@ -185,13 +239,19 @@ for (;;) {
     envs.forEach((e, i) => resetOut.set(e.reset(), i * obsDim));
     startGhost();
     writeAll(bytes(resetOut));
+  } else if (cmd[0] === 0x55) {
+    const raw = readExact(16);
+    if (!raw) break;
+    const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    const g = dv.getFloat32(0, true), tp = dv.getFloat32(4, true), ks = dv.getFloat32(8, true), ns = dv.getFloat32(12, true);
+    for (const e of envs) e.updateRewardWeights(g, tp, ks, ns);
   } else if (cmd[0] === 0x53) {
     const actions = readExact(N);
     if (!actions) break;
     const tail = N * 2 * obsDim;
     envs.forEach((e, i) => {
       const [reward, done] = e.step(actions[i]!);
-      if (i === 0) recordGhost(e, done);
+      if (i === 0) { recordGhost(e, done); saveTrajectory(e, done); }
       stepOut.set(e.obs, (N + i) * obsDim);
       const t = tail + i * 6;
       stepOut[t] = reward; stepOut[t + 1] = done; stepOut[t + 2] = e.outcome; stepOut[t + 3] = e.progress; stepOut[t + 4] = e.steps; stepOut[t + 5] = e.raceMs;

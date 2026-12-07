@@ -23,11 +23,14 @@ from .asset_cache import WarpTrackAssets, load_or_export_assets
 from .kernels_input_frame import launch_frame_begin, launch_frame_end
 from .kernels_obstacles_rail import prepare_obstacle_templates
 from .kernels_rl import (
+    PRO_OBS_DIM_FULL,
+    RL_OBS_DIM,
     WarpRlState,
     launch_post_frame,
     launch_rl_auto_reset,
     launch_rl_decision_end,
     launch_rl_decode,
+    launch_rl_update_reward_weights,
 )
 from .kernels_substep import launch_substeps
 from .lidar import WarpRayGridLidar
@@ -77,6 +80,71 @@ def rollout_store_pre_step_kernel(
         act_buf[row, e, h] = act_cur[e, h]
     logp_buf[row, e] = logp_cur[e]
     val_buf[row, e] = val_cur[e]
+
+
+@wp.kernel
+def pro_rollout_store_pre_step_kernel(
+    t_base: wp.array(dtype=int),
+    k_offset: int,
+    obs_dim: int,
+    win_len: int,
+    dyn_dim: int,
+    obs_cur: wp.array2d(dtype=float),
+    win_cur: wp.array3d(dtype=float),
+    act_cur: wp.array2d(dtype=wp.int64),
+    logp_cur: wp.array(dtype=float),
+    val_cur: wp.array2d(dtype=float),
+    obs_buf: wp.array3d(dtype=float),
+    win_buf: wp.array4d(dtype=wp.float16),
+    act_buf: wp.array3d(dtype=wp.int64),
+    logp_buf: wp.array2d(dtype=float),
+    val_buf: wp.array3d(dtype=float),
+):
+    e = wp.tid()
+    row = t_base[0] + k_offset
+    for d in range(obs_dim):
+        obs_buf[row, e, d] = obs_cur[e, d]
+    for w in range(win_len):
+        for c in range(dyn_dim):
+            win_buf[row, e, w, c] = wp.float16(win_cur[e, w, c])
+    for h in range(5):
+        act_buf[row, e, h] = act_cur[e, h]
+    logp_buf[row, e] = logp_cur[e]
+    val_buf[row, e, 0] = val_cur[e, 0]
+    val_buf[row, e, 1] = val_cur[e, 1]
+
+
+@wp.kernel
+def pro_rollout_store_post_step_kernel(
+    t_base: wp.array(dtype=int),
+    k_offset: int,
+    rew: wp.array(dtype=float),
+    done: wp.array(dtype=int),
+    boot_val: wp.array2d(dtype=float),
+    returns_acc: wp.array(dtype=wp.float64),
+    ret_var: wp.array(dtype=wp.float64),
+    rew_buf: wp.array2d(dtype=float),
+    done_buf: wp.array2d(dtype=float),
+    trunc_boot_buf: wp.array3d(dtype=float),
+):
+    """Scale reward, store separate Twin-Gamma done==2 bootstrap values, reset returns_acc[done!=0]."""
+    e = wp.tid()
+    row = t_base[0] + k_offset
+    denom = wp.sqrt(ret_var[0]) + wp.float64(1.0e-8)
+    scaled = float(wp.float64(rew[e]) / denom)
+    d = done[e]
+    if d == 2:
+        trunc_boot_buf[row, e, 0] = boot_val[e, 0]
+        trunc_boot_buf[row, e, 1] = boot_val[e, 1]
+    else:
+        trunc_boot_buf[row, e, 0] = 0.0
+        trunc_boot_buf[row, e, 1] = 0.0
+    if d != 0:
+        returns_acc[e] = wp.float64(0.0)
+        done_buf[row, e] = 1.0
+    else:
+        done_buf[row, e] = 0.0
+    rew_buf[row, e] = scaled
 
 
 @wp.kernel
@@ -256,16 +324,26 @@ class WarpKartVecEnv:
         ksv_time_reward: float = 0.0,
         ksv_route_reward: float = 0.0,
         virtual_wall_file: str = "",
+        dual_boost: str = "auto",
+        min_repress_ticks: int = 0,
+        pro_obs: bool = False,
+        time_penalty: float = 0.0,
+        kinetic_shaping: float = 0.0,
+        nitro_shaping: float = 0.0,
+        shaping_gamma: float = 0.9992,
         parity: str = "fast",
         device: str | torch.device = "cuda:0",
         assets: WarpTrackAssets | None = None,
     ):
         wp.init()
         self.torch_device = torch.device(device)
-        if self.torch_device.type != "cuda":
-            raise ValueError(f"WarpKartVecEnv requires a CUDA device, got {device}")
-        dev_idx = self.torch_device.index if self.torch_device.index is not None else 0
-        self.wp_device = f"cuda:{dev_idx}"
+        if self.torch_device.type == "cuda":
+            dev_idx = self.torch_device.index if self.torch_device.index is not None else 0
+            self.wp_device = f"cuda:{dev_idx}"
+        elif self.torch_device.type == "cpu":
+            self.wp_device = "cpu"
+        else:
+            raise ValueError(f"WarpKartVecEnv requires a CUDA or CPU device, got {device}")
 
         self.mode = mode
         self.eval_mode = (mode == "eval")
@@ -274,7 +352,9 @@ class WarpKartVecEnv:
         self.B = int(num_envs)
         self.n = self.B
         self.total = self.B
-        self.obs_dim = 82
+        self.pro_obs = bool(pro_obs)
+        self.min_repress_ticks = max(0, int(min_repress_ticks))
+        self.obs_dim = PRO_OBS_DIM_FULL if self.pro_obs else RL_OBS_DIM
         self.workers: list[Any] = []  # VecEnv compatibility for train.py race() watchdog
 
         # Load / export authoritative track & vehicle assets
@@ -287,6 +367,7 @@ class WarpKartVecEnv:
                 laps=int(laps),
                 shortcut_walls=bool(shortcut_walls and not self.eval_mode),
                 booster=bool(race_booster),
+                dual_boost=str(dual_boost or "auto"),
                 speed_grade=int(race_speed),
                 speed_version=str(race_version or "国服"),
                 equal_branches=bool(equal_branch_progress),
@@ -296,7 +377,10 @@ class WarpKartVecEnv:
         self.scene = WarpScene(assets, device=self.wp_device, parity_mode=str(parity).lower())
         self.route = RouteGpuData(assets, device=self.wp_device)
         self.lap_length = float(self.route.lap_length)
-        self.sim = WarpSimState(self.B, self.scene, self.route, assets, device=self.wp_device)
+        self.sim = WarpSimState(
+            self.B, self.scene, self.route, assets,
+            device=self.wp_device, min_repress_ticks=self.min_repress_ticks,
+        )
         self.sim.seed_rng(int(seed))
         if self.sim.n_anim > 0:
             prepare_obstacle_templates(self.sim, tick_ms=self.tick_ms)
@@ -327,10 +411,16 @@ class WarpKartVecEnv:
             "ksv_reference": str(ksv_reference or ""),
             "ksv_time_reward": float(ksv_time_reward),
             "ksv_route_reward": float(ksv_route_reward),
+            "pro_obs": self.pro_obs,
+            "min_repress_ticks": self.min_repress_ticks,
+            "time_penalty": float(time_penalty),
+            "kinetic_shaping": float(kinetic_shaping),
+            "nitro_shaping": float(nitro_shaping),
+            "shaping_gamma": float(shaping_gamma),
         }
         self.rl = WarpRlState(self.sim, rl_opts)
 
-        # Persistent zero-copy CUDA tensors shared with Warp (created ONCE)
+        # Persistent zero-copy tensors shared with Warp (created ONCE)
         self.obs_t = torch.zeros((self.B, self.obs_dim), dtype=torch.float32, device=self.torch_device)
         self.final_obs_t = torch.zeros((self.B, self.obs_dim), dtype=torch.float32, device=self.torch_device)
         self.rew_t = torch.zeros((self.B,), dtype=torch.float32, device=self.torch_device)
@@ -348,7 +438,23 @@ class WarpKartVecEnv:
     def _default_wp_stream(self, stream=None):
         if stream is not None:
             return stream
-        return wp.stream_from_torch(torch.cuda.current_stream(self.torch_device))
+        if self.torch_device.type == "cuda":
+            return wp.stream_from_torch(torch.cuda.current_stream(self.torch_device))
+        return None
+
+    def update_reward_weights(
+        self,
+        gauge_reward: float,
+        time_penalty: float,
+        kinetic_shaping: float,
+        nitro_shaping: float,
+        stream=None,
+    ) -> None:
+        """Update live curriculum reward weights & recompute PBRS potentials in-place on GPU."""
+        wp_stream = self._default_wp_stream(stream)
+        launch_rl_update_reward_weights(
+            self.rl, gauge_reward, time_penalty, kinetic_shaping, nitro_shaping, stream=wp_stream,
+        )
 
     def reset_gpu(self, force_mode: int | None = None, stream=None) -> torch.Tensor:
         """Reset all B environments in-place on GPU and return zero-copy `obs_t`."""
@@ -395,14 +501,20 @@ class WarpKartVecEnv:
 
     def reset(self, force_mode: int | None = None) -> np.ndarray:
         self.reset_gpu(force_mode=force_mode)
-        torch.cuda.current_stream(self.torch_device).synchronize()
+        if self.torch_device.type == "cuda":
+            torch.cuda.current_stream(self.torch_device).synchronize()
+        else:
+            wp.synchronize()
         return self.obs_t.cpu().numpy().copy()
 
     def step(self, encoded_actions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         heads_np = _decode_encoded_actions_np(encoded_actions)
         self.act_5h_t.copy_(torch.from_numpy(heads_np), non_blocking=False)
         self.step_gpu_wp(self.act_5h_wp)
-        torch.cuda.current_stream(self.torch_device).synchronize()
+        if self.torch_device.type == "cuda":
+            torch.cuda.current_stream(self.torch_device).synchronize()
+        else:
+            wp.synchronize()
         return (
             self.obs_t.cpu().numpy().copy(),
             self.final_obs_t.cpu().numpy().copy(),
@@ -768,3 +880,319 @@ class RolloutGraphRunner:
             "ret_count": ret_count,
             "sim_s": sim_s,
         }
+
+
+class ProRolloutGraphRunner:
+    """Zero-copy, zero-sync GPU rollout driver for `ProPolicy` (137-dim + 16x53 window + Twin-Gamma).
+
+    Captures `K` consecutive `(policy.act(obs, win) -> Warp step -> Twin-Gamma done==2 bootstrap ->
+    branchless window roll/reset -> float64 return-variance scaling -> rollout buffer write)` steps
+    into a single `torch.cuda.CUDAGraph` on a dedicated CUDA stream.
+    """
+
+    def __init__(
+        self,
+        env: WarpKartVecEnv,
+        policy: torch.nn.Module,
+        T: int,
+        gamma_long: float,
+        dyn_indices: list[int] | tuple[int, ...],
+        *,
+        window: int = 16,
+        graph_steps: int = 32,
+        ret_var: float = 1.0,
+        ret_count: float = 1e-4,
+    ):
+        self.env = env
+        self.policy = policy
+        self.T = int(T)
+        self.B = env.B
+        self.D = env.obs_dim
+        self.W = int(window)
+        self.dyn_dim = len(dyn_indices)
+        self.gamma_long = float(gamma_long)
+        self.graph_steps = int(graph_steps)
+        if self.graph_steps < 0:
+            raise ValueError(f"graph_steps must be >= 0, got {graph_steps}")
+        if self.graph_steps > 0 and self.T % self.graph_steps != 0:
+            raise ValueError(f"rollout length T={self.T} must be divisible by graph_steps={self.graph_steps}")
+
+        self.device = env.torch_device
+        if self.device.type != "cuda":
+            raise ValueError("ProRolloutGraphRunner requires a CUDA WarpKartVecEnv")
+        self.wp_device = env.wp_device
+
+        self.stream = torch.cuda.Stream(device=self.device)
+        self.wp_stream = wp.stream_from_torch(self.stream)
+
+        self.dyn_idx = torch.tensor(list(dyn_indices), dtype=torch.long, device=self.device)
+        self.win_t = torch.zeros((self.B, self.W, self.dyn_dim), dtype=torch.float32, device=self.device)
+        init_dyn = env.obs_t.index_select(-1, self.dyn_idx)
+        self.win_t.copy_(init_dyn.unsqueeze(1).expand(self.B, self.W, self.dyn_dim))
+
+        # Pre-allocated GPU rollout buffers (win_buf stored in fp16 matching train_pro.py)
+        self.obs_buf = torch.empty((self.T, self.B, self.D), dtype=torch.float32, device=self.device)
+        self.win_buf = torch.empty((self.T, self.B, self.W, self.dyn_dim), dtype=torch.float16, device=self.device)
+        self.act_buf = torch.empty((self.T, self.B, 5), dtype=torch.int64, device=self.device)
+        self.logp_buf = torch.empty((self.T, self.B), dtype=torch.float32, device=self.device)
+        self.rew_buf = torch.empty((self.T, self.B), dtype=torch.float32, device=self.device)
+        self.done_buf = torch.empty((self.T, self.B), dtype=torch.float32, device=self.device)
+        self.val_buf = torch.empty((self.T, self.B, 2), dtype=torch.float32, device=self.device)
+        self.trunc_boot_buf = torch.zeros((self.T, self.B, 2), dtype=torch.float32, device=self.device)
+        self.last_value = torch.empty((self.B, 2), dtype=torch.float32, device=self.device)
+
+        # Fixed-address per-step scratch tensors
+        self.cur_logp_t = torch.empty((self.B,), dtype=torch.float32, device=self.device)
+        self.cur_val_t = torch.empty((self.B, 2), dtype=torch.float32, device=self.device)
+        self.boot_val_t = torch.empty((self.B, 2), dtype=torch.float32, device=self.device)
+        self.t_base_t = torch.zeros((1,), dtype=torch.int32, device=self.device)
+
+        # Exact float64 return-variance state on GPU (discounting at gamma_long)
+        self.returns_acc_t = torch.zeros((self.B,), dtype=torch.float64, device=self.device)
+        self.ret_var_t = torch.tensor([float(ret_var)], dtype=torch.float64, device=self.device)
+        self.ret_count_t = torch.tensor([float(ret_count)], dtype=torch.float64, device=self.device)
+
+        # Single round-end pinned D2H buffer (11 float64 = 88 bytes once per round)
+        self.stats_gpu_t = torch.zeros((11,), dtype=torch.float64, device=self.device)
+        self.stats_pin_t = torch.empty((11,), dtype=torch.float64, pin_memory=True)
+
+        # Persistent zero-copy Warp views (created ONCE before capture)
+        self.win_wp = wp.from_torch(self.win_t, requires_grad=False)
+        self.obs_buf_wp = wp.from_torch(self.obs_buf, requires_grad=False)
+        self.win_buf_wp = wp.from_torch(self.win_buf, requires_grad=False, dtype=wp.float16)
+        self.act_buf_wp = wp.from_torch(self.act_buf, requires_grad=False)
+        self.logp_buf_wp = wp.from_torch(self.logp_buf, requires_grad=False)
+        self.rew_buf_wp = wp.from_torch(self.rew_buf, requires_grad=False)
+        self.done_buf_wp = wp.from_torch(self.done_buf, requires_grad=False)
+        self.val_buf_wp = wp.from_torch(self.val_buf, requires_grad=False)
+        self.trunc_boot_buf_wp = wp.from_torch(self.trunc_boot_buf, requires_grad=False)
+        self.cur_logp_wp = wp.from_torch(self.cur_logp_t, requires_grad=False)
+        self.cur_val_wp = wp.from_torch(self.cur_val_t, requires_grad=False)
+        self.boot_val_wp = wp.from_torch(self.boot_val_t, requires_grad=False)
+        self.t_base_wp = wp.from_torch(self.t_base_t, requires_grad=False)
+        self.returns_acc_wp = wp.from_torch(self.returns_acc_t, requires_grad=False)
+        self.ret_var_wp = wp.from_torch(self.ret_var_t, requires_grad=False)
+        self.ret_count_wp = wp.from_torch(self.ret_count_t, requires_grad=False)
+        self.stats_gpu_wp = wp.from_torch(self.stats_gpu_t, requires_grad=False)
+
+        self.ev_rollout_start = torch.cuda.Event(enable_timing=True)
+        self.ev_rollout_end = torch.cuda.Event(enable_timing=True)
+
+        self.graph: torch.cuda.CUDAGraph | None = None
+        if self.graph_steps > 0:
+            self._capture_chunk_graph()
+
+    def set_return_stats(self, ret_var: float, ret_count: float, reset_acc: bool = False) -> None:
+        with torch.cuda.stream(self.stream):
+            self.ret_var_t.fill_(float(ret_var))
+            self.ret_count_t.fill_(float(ret_count))
+            if reset_acc:
+                self.returns_acc_t.zero_()
+
+    def update_reward_weights(
+        self,
+        gauge_reward: float,
+        time_penalty: float,
+        kinetic_shaping: float,
+        nitro_shaping: float,
+    ) -> None:
+        default_stream = torch.cuda.current_stream(self.device)
+        self.stream.wait_stream(default_stream)
+        with torch.cuda.stream(self.stream):
+            self.env.update_reward_weights(
+                gauge_reward, time_penalty, kinetic_shaping, nitro_shaping, stream=self.wp_stream,
+            )
+
+    def _run_chunk_ops(self, k_steps: int) -> None:
+        env = self.env
+        wp_stream = self.wp_stream
+        wp_dev = self.wp_device
+        B = self.B
+        gamma_f64 = float(self.gamma_long)
+
+        with torch.no_grad():
+            for k in range(k_steps):
+                act, logp, val = self.policy.act(env.obs_t, self.win_t, deterministic=False)
+                env.act_5h_t.copy_(act)
+                self.cur_logp_t.copy_(logp)
+                self.cur_val_t.copy_(val)
+
+                wp.launch(
+                    pro_rollout_store_pre_step_kernel,
+                    dim=B,
+                    block_dim=128,
+                    inputs=[
+                        self.t_base_wp, k, self.D, self.W, self.dyn_dim,
+                        env.obs_wp, self.win_wp, env.act_5h_wp, self.cur_logp_wp, self.cur_val_wp,
+                        self.obs_buf_wp, self.win_buf_wp, self.act_buf_wp, self.logp_buf_wp, self.val_buf_wp,
+                    ],
+                    device=wp_dev,
+                    stream=wp_stream,
+                )
+
+                env.step_gpu_wp(env.act_5h_wp, stream=wp_stream)
+
+                # Compute Twin-Gamma truncation bootstrap on pre-reset final_obs & pre-reset history
+                f_dyn = env.final_obs_t.index_select(-1, self.dyn_idx)
+                f_win = torch.cat([self.win_t[:, 1:, :], f_dyn.unsqueeze(1)], dim=1)
+                boot_val = self.policy.value(env.final_obs_t, f_win)
+                self.boot_val_t.copy_(boot_val)
+
+                # Branchless causal window update from post-reset obs_t (0 host syncs)
+                nxt_dyn = env.obs_t.index_select(-1, self.dyn_idx)
+                rolled = torch.cat([self.win_t[:, 1:, :], nxt_dyn.unsqueeze(1)], dim=1)
+                fresh = nxt_dyn.unsqueeze(1).expand_as(rolled)
+                rst = (env.done_t != 0).view(-1, 1, 1)
+                self.win_t.copy_(torch.where(rst, fresh, rolled))
+
+                wp.launch(
+                    ret_var_update_f64_kernel,
+                    dim=1,
+                    block_dim=128,
+                    inputs=[
+                        B, gamma_f64, env.rew_wp,
+                        self.returns_acc_wp, self.ret_var_wp, self.ret_count_wp,
+                    ],
+                    device=wp_dev,
+                    stream=wp_stream,
+                )
+                wp.launch(
+                    pro_rollout_store_post_step_kernel,
+                    dim=B,
+                    block_dim=128,
+                    inputs=[
+                        self.t_base_wp, k,
+                        env.rew_wp, env.done_wp, self.boot_val_wp,
+                        self.returns_acc_wp, self.ret_var_wp,
+                        self.rew_buf_wp, self.done_buf_wp, self.trunc_boot_buf_wp,
+                    ],
+                    device=wp_dev,
+                    stream=wp_stream,
+                )
+
+            wp.launch(
+                advance_t_base_kernel,
+                dim=1,
+                block_dim=128,
+                inputs=[self.t_base_wp, k_steps, self.T],
+                device=wp_dev,
+                stream=wp_stream,
+            )
+
+    def _capture_chunk_graph(self) -> None:
+        K = self.graph_steps
+        snap = self.env.snapshot_state()
+        win_snap = self.win_t.clone()
+        ret_acc_snap = self.returns_acc_t.clone()
+        ret_var_snap = self.ret_var_t.clone()
+        ret_cnt_snap = self.ret_count_t.clone()
+        torch_rng_snap = torch.cuda.get_rng_state(self.device)
+
+        self.stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(self.stream):
+            for _ in range(2):
+                self.t_base_t.zero_()
+                self._run_chunk_ops(K)
+        self.stream.synchronize()
+
+        self.env.restore_state(snap)
+        self.win_t.copy_(win_snap)
+        self.returns_acc_t.copy_(ret_acc_snap)
+        self.ret_var_t.copy_(ret_var_snap)
+        self.ret_count_t.copy_(ret_cnt_snap)
+        self.t_base_t.zero_()
+        torch.cuda.set_rng_state(torch_rng_snap, self.device)
+        torch.cuda.synchronize(self.device)
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=self.stream):
+            self._run_chunk_ops(K)
+        self.stream.synchronize()
+
+        self.env.restore_state(snap)
+        self.win_t.copy_(win_snap)
+        self.returns_acc_t.copy_(ret_acc_snap)
+        self.ret_var_t.copy_(ret_var_snap)
+        self.ret_count_t.copy_(ret_cnt_snap)
+        self.t_base_t.zero_()
+        torch.cuda.set_rng_state(torch_rng_snap, self.device)
+        torch.cuda.synchronize(self.device)
+        self.graph = g
+
+    def run_round_async(self) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+    ]:
+        default_stream = torch.cuda.current_stream(self.device)
+        self.stream.wait_stream(default_stream)
+
+        with torch.cuda.stream(self.stream):
+            self.ev_rollout_start.record(self.stream)
+            wp.launch(
+                zero_rl_stats_kernel,
+                dim=1,
+                block_dim=128,
+                inputs=[
+                    self.env.rl.stat_ep_count,
+                    self.env.rl.stat_outcomes,
+                    self.env.rl.stat_ep_m_sum,
+                    self.env.rl.stat_ep_s_sum,
+                    self.t_base_wp,
+                ],
+                device=self.wp_device,
+                stream=self.wp_stream,
+            )
+            if self.graph is not None:
+                n_chunks = self.T // self.graph_steps
+                for _ in range(n_chunks):
+                    self.graph.replay()
+            else:
+                self._run_chunk_ops(self.T)
+
+            with torch.no_grad():
+                self.last_value.copy_(self.policy.value(self.env.obs_t, self.win_t))
+
+            wp.launch(
+                pack_round_stats_kernel,
+                dim=1,
+                block_dim=128,
+                inputs=[
+                    self.env.rl.stat_ep_count,
+                    self.env.rl.stat_outcomes,
+                    self.env.rl.stat_ep_m_sum,
+                    self.env.rl.stat_ep_s_sum,
+                    self.ret_var_wp,
+                    self.ret_count_wp,
+                    self.stats_gpu_wp,
+                ],
+                device=self.wp_device,
+                stream=self.wp_stream,
+            )
+            self.stats_pin_t.copy_(self.stats_gpu_t, non_blocking=True)
+            self.ev_rollout_end.record(self.stream)
+
+        default_stream.wait_stream(self.stream)
+        return (
+            self.obs_buf, self.win_buf, self.act_buf, self.logp_buf,
+            self.rew_buf, self.done_buf, self.val_buf, self.trunc_boot_buf, self.last_value,
+        )
+
+    def read_round_stats_after_sync(self) -> dict[str, Any]:
+        arr = self.stats_pin_t.numpy()
+        ep_count = int(round(float(arr[0])))
+        outcomes = np.array([int(round(float(arr[1 + i]))) for i in range(6)], dtype=np.int64)
+        ep_m_sum = float(arr[7])
+        ep_s_sum = float(arr[8])
+        ret_var = float(arr[9])
+        ret_count = float(arr[10])
+        sim_s = float(self.ev_rollout_start.elapsed_time(self.ev_rollout_end)) / 1000.0
+        return {
+            "ep_count": ep_count,
+            "outcomes": outcomes,
+            "ep_m_sum": ep_m_sum,
+            "ep_s_sum": ep_s_sum,
+            "ret_var": ret_var,
+            "ret_count": ret_count,
+            "sim_s": sim_s,
+        }
+

@@ -198,7 +198,7 @@ export interface Obs {
   wall: boolean; done: "" | "finished" | "fell" | "stuck"; raceMs: number;
 }
 
-const KEY_ORDER: [keyof Keys, number][] = [
+export const KEY_ORDER: [keyof Keys, number][] = [
   ["up", DrivingAction.Forward], ["down", DrivingAction.Reverse],
   ["left", DrivingAction.SteerLeft], ["right", DrivingAction.SteerRight],
   ["drift", DrivingAction.Drift], ["boost", DrivingAction.UseItemOrBooster],
@@ -287,6 +287,11 @@ export class KartEnv {
   /** Who arms the dual booster; see DualBoost. */
   readonly dualBoost: DualBoost;
   readonly kartItemId: number;
+  /** Minimum physics ticks (16 ms game time each) a released key must stay up before pressing again (0 = off). */
+  readonly minRepressTicks: number;
+  readonly repressCooldown = new Int32Array(KEY_ORDER.length);
+  /** Key edges actually dispatched on the most recent physics tick, in dispatch order. */
+  lastEvents: { action: number; down: boolean }[] = [];
   /** "assist": the key events the environment put in front of the driver's own in the last step(), if any. */
   lastTap?: readonly { action: number; down: boolean }[];
   /** "assist": how many times the environment has tapped the booster key since the race started. */
@@ -303,10 +308,11 @@ export class KartEnv {
   constructor(options: { track: string; trackId?: string; param: string; laps: number; tickMs?: number; speedGrade?: number;
     engineGrade?: number; kartItemId?: number; kartBuild?: string; shortcutWalls?: boolean; booster?: boolean;
     version?: string; stationaryRoads?: boolean; allowRouteSurfaces?: readonly string[]; railConfig?: RailRegistry;
-    virtualWalls?: string; share?: KartEnv; dualBoost?: DualBoost }) {
+    virtualWalls?: string; share?: KartEnv; dualBoost?: DualBoost; minRepressTicks?: number }) {
     this.laps = options.laps;
     this.dualBoost = options.dualBoost ?? options.share?.dualBoost ?? "auto";
     this.kartItemId = options.kartItemId ?? options.share?.kartItemId ?? 0;
+    this.minRepressTicks = Math.max(0, Math.trunc(options.minRepressTicks ?? options.share?.minRepressTicks ?? 0));
     this.trackId = options.trackId ?? "";
     // A race on a shared track runs at that track's tick length unless it names its own (16 ms, or the 8 ms of an 8 ms 指法).
     this.tickMs = options.tickMs ?? options.share?.tickMs ?? 16;
@@ -422,7 +428,8 @@ export class KartEnv {
     this.coord = new NormalRaceCoordinator("solo", this.world, v, () => {},
       { isSoloMode: () => true, isMultiplayerMode: () => false });
     this.acc = new DrivingInputAccumulator();
-    this.held = {}; this.done = ""; this.raceMs = 0; this.lapTimes = []; this.taps = 0;
+    this.held = {}; this.repressCooldown.fill(0); this.lastEvents = [];
+    this.done = ""; this.raceMs = 0; this.lapTimes = []; this.taps = 0;
     this.lowSpeedResetStartedAt = 0;
     this.animation = new KartAnimation(this.profile.clipMs); this.lastPhysicsState = 0;
     this.now = 10_000;
@@ -459,7 +466,8 @@ export class KartEnv {
     this.coord = new NormalRaceCoordinator("solo", this.world, v, () => {},
       { isSoloMode: () => true, isMultiplayerMode: () => false });
     this.acc = new DrivingInputAccumulator();
-    this.held = {}; this.done = ""; this.raceMs = 0; this.lapTimes = []; this.lowSpeedResetStartedAt = 0; this.taps = 0;
+    this.held = {}; this.repressCooldown.fill(0); this.lastEvents = [];
+    this.done = ""; this.raceMs = 0; this.lapTimes = []; this.lowSpeedResetStartedAt = 0; this.taps = 0;
     this.animation = new KartAnimation(this.profile.clipMs); this.lastPhysicsState = 0;
     this.now = 10_000;
     this.obstacles?.reset(this.now + this.tickMs);
@@ -476,9 +484,22 @@ export class KartEnv {
     const previous = this.world.getRouteState(this.v);
     const now = this.now, startAt = this.startAt, lastLap = this.lastLap, lastLapAt = this.lastLapAt;
     const lapTimes = this.lapTimes.slice(), section = previous.section, taps = this.taps;
+    const wasHeld: Keys = { ...this.held };
+    const savedCooldown = new Int32Array(this.repressCooldown);
+    const savedEvents = this.lastEvents.slice();
     const frame = this.road.sections[section]?.frames?.[0];
     if (!frame) { this.done = "fell"; return; }
     this.resetAt(section, { position: frame.position, forward: frame.forward, up: frame.up });
+    this.repressCooldown.set(savedCooldown);
+    this.lastEvents = savedEvents;
+    for (let k = 0; k < KEY_ORDER.length; k++) {
+      const [name, action] = KEY_ORDER[k]!;
+      if (wasHeld[name]) {
+        this.lastEvents.push({ action, down: false });
+        if (this.minRepressTicks > 0)
+          this.repressCooldown[k] = Math.max(this.repressCooldown[k]!, Math.max(0, this.minRepressTicks - 1));
+      }
+    }
     const restored = { ...this.world.getRouteState(this.v), lap: previous.lap,
       completedDistance: previous.completedDistance, distance: previous.distance };
     this.world.routeStates.set(this.v, restored);
@@ -508,6 +529,7 @@ export class KartEnv {
 
   step(keys: Keys): Obs {
     this.lastTap = undefined;
+    this.lastEvents = [];
     if (this.done) return this.obs(false);
     const v = this.v;
     this.now += this.tickMs;
@@ -533,10 +555,20 @@ export class KartEnv {
 
   private applyKeys(keys: Keys): void {
     const events: { action: number; down: boolean }[] = [];
-    for (const [name, action] of KEY_ORDER) {
-      const want = !!keys[name];
-      if (want !== !!this.held[name]) { events.push({ action, down: want }); this.held[name] = want; }
+    const gated = this.minRepressTicks > 0 && !this.v?.runtime?.raceMotionLocked;
+    for (let k = 0; k < KEY_ORDER.length; k++) {
+      const [name, action] = KEY_ORDER[k]!;
+      const prevHeld = !!this.held[name];
+      let want = !!keys[name];
+      if (gated && !prevHeld && want && this.repressCooldown[k]! > 0) want = false;
+      if (want !== prevHeld) {
+        events.push({ action, down: want });
+        this.held[name] = want;
+        if (gated && !want) this.repressCooldown[k] = this.minRepressTicks;
+      }
+      if (gated && !this.held[name] && this.repressCooldown[k]! > 0) this.repressCooldown[k]!--;
     }
+    this.lastEvents = events;
     if (events.length) this.acc.dispatch(events, effect => this.route(effect));
   }
 

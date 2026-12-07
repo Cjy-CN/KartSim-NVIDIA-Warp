@@ -1,7 +1,7 @@
 // RL view of KartEnv. Everything here is map-independent: the observation is the car state,
 // the next few route gates in the car frame and a boundary lidar; the reward is progress
 // between the track's own gates. No human reference line is used.
-import { KartEnv, type Keys } from "./kartenv";
+import { KartEnv, KEY_ORDER, type Keys } from "./kartenv";
 import { decodeAction, encodeAction, steerObservation } from "./action-space";
 import { applyFinishDriftDistanceGuard, buildFinishContext, finishContext, FINISH_OBS_DIM } from "./finish-context";
 import { ExceedRewardTracker } from "./exceed-reward";
@@ -15,6 +15,7 @@ interface Vec { x: number; y: number; z: number }
 interface Gate { c: Vec; n: Vec }
 
 export const N_GATES = 5;
+export const PRO_FAR_GATE_STEPS = [6, 8, 10, 13, 16, 20, 25] as const;
 const RAY_DEG = [-90, -60, -40, -25, -12, 0, 12, 25, 40, 60, 90];
 const RAY_COS = RAY_DEG.map(d => Math.cos(d * Math.PI / 180));
 const RAY_SIN = RAY_DEG.map(d => Math.sin(d * Math.PI / 180));
@@ -22,6 +23,7 @@ const RAY_RANGE = RAY_DEG.map(d => Math.abs(d) >= 60 ? 30 : 80);
 const RAY_STEPS = [2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 8, 8, 8, 8, 8];
 const CAR_DIM = 33;
 export const OBS_DIM = CAR_DIM + N_GATES * 5 + RAY_DEG.length * 2;
+export const PRO_OBS_DIM = FINISH_OBS_DIM + KEY_ORDER.length * 2 + 6 + PRO_FAR_GATE_STEPS.length * 5; // 137
 // steer(none,left,right,both) x accel(none,forward,back) x drift x booster x exceed = 96.
 
 export const OUTCOME = { running: 0, finished: 1, fell: 2, stuck: 3, noProgress: 4, truncated: 5 } as const;
@@ -257,6 +259,18 @@ export interface RlOptions {
   ksvTimeReward?: number;
   /** Extra metres per metre driven near the reference line (0 = off). */
   ksvRouteReward?: number;
+  /** Append key states, per-key cooldowns, hidden boost timers, and 7 far-field gates (137 total dims). */
+  proObs?: boolean;
+  /** Metres of progress deducted per second of elapsed game time to align return with minimum lap time (0 = off). */
+  timePenalty?: number;
+  /** Weight of potential-based along-track kinetic energy shaping v^2/(2*25) in metres (0 = off). */
+  kineticShaping?: number;
+  /** Weight of potential-based stored nitro + gauge + active burn shaping in metres (0 = off). */
+  nitroShaping?: number;
+  /** Discount factor per decision used in potential-based shaping gamma * Phi(s') - Phi(s). */
+  shapingGamma?: number;
+  /** Record per-16ms-tick key edges for standard kart-ai-live-trajectory-v1 export. */
+  recordTrajectory?: boolean;
 }
 
 export class RlEnv {
@@ -267,6 +281,9 @@ export class RlEnv {
   ksvReward = 0;
   /** Diagnostic only: whether each KSV term ran in the last decision. */
   ksvPaceOn = false; ksvLineOn = false;
+  recordedTicks: { tick: number; timeMs: number; edges: { action: number; down: boolean }[] }[] = [];
+  private tickCounter = 0;
+  private shapingPotential = 0;
   private readonly surface: any;
   private readonly rays: Pick<RayGrid, "queryBest">;
   private base = 0; private section = 0; private potential = 0; private start = 0;
@@ -291,11 +308,50 @@ export class RlEnv {
   private readonly down7: Vec = { x: 0, y: -7, z: 0 }; private readonly downFall: Vec = { x: 0, y: -FALL_PROBE_M, z: 0 };
 
   constructor(shared: KartEnv, readonly info: TrackInfo, readonly options: RlOptions) {
-    this.obs = new Float32Array(FINISH_OBS_DIM);
+    this.obs = new Float32Array(options.proObs ? PRO_OBS_DIM : FINISH_OBS_DIM);
     this.env = new KartEnv({ track: "", param: "", laps: shared.laps, share: shared });
     this.surface = shared.world.surface;
     this.rays = rayGridFor(this.surface);
     for (const fork of info.shortcutForks ?? []) this.shortcutPreferred.set(fork.section, fork.preferred);
+  }
+
+  private alongTrackSpeedMs(): number {
+    const s = this.section, gi = this.info.gateIn[s]!, go = this.info.gateOut[s]!;
+    let dx = go.c.x - gi.c.x, dy = go.c.y - gi.c.y, dz = go.c.z - gi.c.z;
+    let len = Math.hypot(dx, dy, dz);
+    if (len < 1e-3) { dx = go.n.x; dy = go.n.y; dz = go.n.z; len = Math.hypot(dx, dy, dz) || 1; }
+    const vel = this.env.v.body.linearVelocity;
+    const vAlong = (vel.x * dx + vel.y * dy + vel.z * dz) / len;
+    return Math.max(-20, Math.min(100, Number.isFinite(vAlong) ? vAlong : 0));
+  }
+
+  private computeShapingPotential(): number {
+    const kinW = this.options.kineticShaping ?? 0, nitW = this.options.nitroShaping ?? 0;
+    if (!kinW && !nitW) return 0;
+    const v = this.env.v, st = v.state;
+    const vAlong = this.alongTrackSpeedMs();
+    const kin = kinW * (vAlong * Math.abs(vAlong)) / 50.0;
+    if (!nitW) return kin;
+    const [last, remMetres] = finishContext(this.info.finish!, this.env.world.getRouteState(v), this.env.laps);
+    const boostDurationSec = Math.max(0.5, (Number(v.tuning.normalBoosterTime) || 3000) / 1000);
+    const phase = v.runtime.physicsState;
+    const activeBoostFrac = (phase === 3 || phase === 4 || phase === 10)
+      ? Math.min(1.2, Math.max(0, (Number(st.boostTime) || 0) / boostDurationSec)) : 0;
+    const rawNitroUnits = (Number(st.nitro) || 0) + 0.85 * Math.min(Number(st.boostGauge) || 0, 1) + 0.75 * activeBoostFrac;
+    // At ~260-275 km/h (72-76 m/s), one 3.0s nitro burns across ~215-225 m.
+    // Capping final-lap potential by remMetres / 215m gives zero credit for hoarding unburnable bottles (curing end_nitro=2)
+    // and smoothly reaches 0 at remMetres=0 (preserving exact PBRS zero-terminal-bias).
+    const usableCap = last ? Math.max(0, remMetres / 215.0) : 4.0;
+    const res = nitW * Math.min(rawNitroUnits, usableCap);
+    return kin + res;
+  }
+
+  updateRewardWeights(gaugeReward: number, timePenalty: number, kineticShaping: number, nitroShaping: number): void {
+    this.options.gaugeReward = gaugeReward;
+    this.options.timePenalty = timePenalty;
+    this.options.kineticShaping = kineticShaping;
+    this.options.nitroShaping = nitroShaping;
+    this.shapingPotential = this.computeShapingPotential();
   }
 
   reset(forceOfficial?: boolean): Float32Array {
@@ -348,6 +404,7 @@ export class RlEnv {
     this.rescueGrace = 0;
     this.creepStep = 0; this.creepProgress = 0;
     this.prev = [0, 0, 0, 0, 0];
+    this.recordedTicks = []; this.tickCounter = 0;
     this.gauge = Math.min(this.env.v.state.boostGauge, 1); this.boosters = this.env.v.state.nitro;
     this.miniBoostActive = this.env.v.runtime.physicsState === 2;
     this.exceeding = !!this.env.v.runtime.instantAccelerationActive;
@@ -358,6 +415,7 @@ export class RlEnv {
     this.bestDistance = route.distance;
     this.guardLap = route.lap;
     this.lastRaceMs = this.env.now - this.env.startAt;
+    this.shapingPotential = this.computeShapingPotential();
     this.observe();
     return this.obs;
   }
@@ -415,6 +473,14 @@ export class RlEnv {
     let wall = false, ended = "";
     for (let i = 0; i < this.options.repeat; i++) {
       const o = this.env.step(keys);
+      if (this.options.recordTrajectory) {
+        this.recordedTicks.push({
+          tick: this.tickCounter,
+          timeMs: this.tickCounter * 16,
+          edges: this.env.lastEvents.map(e => ({ action: e.action, down: e.down })),
+        });
+        this.tickCounter++;
+      }
       wall ||= o.wall;
       this.follow();
       if (o.done) { ended = o.done; this.raceMs = o.raceMs; break; }
@@ -580,6 +646,22 @@ export class RlEnv {
     else if (this.steps >= (this.options.finishAware && this.official
       ? Math.max(this.options.maxSteps, Math.trunc(300 / (this.options.repeat * 0.016)))
       : this.options.maxSteps)) { this.outcome = OUTCOME.truncated; done = 2; }
+    if (this.options.timePenalty) {
+      reward -= REWARD_PER_M * this.options.timePenalty * this.options.repeat * 0.016;
+    }
+    if (this.options.kineticShaping || this.options.nitroShaping) {
+      const nextPhi = this.computeShapingPotential();
+      const shapingGamma = this.options.shapingGamma ?? 0.9992;
+      if (rescued) {
+        this.shapingPotential = nextPhi;
+      } else if (done === 1 && this.outcome !== OUTCOME.finished) {
+        reward += REWARD_PER_M * (-this.shapingPotential);
+        this.shapingPotential = 0;
+      } else {
+        reward += REWARD_PER_M * (shapingGamma * nextPhi - this.shapingPotential);
+        this.shapingPotential = nextPhi;
+      }
+    }
     return [reward, done];
   }
 
@@ -619,7 +701,7 @@ export class RlEnv {
     o[i++] = this.prev[4]!;
     const airborne = Math.min(1, Math.max(0, (p.y - ground) / 5));
     o[i++] = Math.max(airborne, this.info.jumpHint?.[this.section] ?? 0);
-    for (let g = 0, s = this.section; g < N_GATES; g++, s = this.info.next[s]!) {
+    for (let g = 0, s = this.section; g < N_GATES; g++, s = this.options.proObs ? (this.shortcutPreferred.get(s) ?? this.info.next[s]!) : this.info.next[s]!) {
       const gate = this.info.gateOut[s]!, dx = gate.c.x - p.x, dz = gate.c.z - p.z;
       o[i++] = Math.max(-4, Math.min(4, (dx * fx + dz * fz) / 100));
       o[i++] = Math.max(-4, Math.min(4, (dx * rx + dz * rz) / 100));
@@ -658,6 +740,37 @@ export class RlEnv {
     }
     const [last, metres] = finishContext(this.info.finish!, env.world.getRouteState(v), env.laps);
     o[80] = last; o[81] = metres / 1000;
+    if (this.options.proObs) {
+      let j = 82;
+      const denom = Math.max(1, env.minRepressTicks);
+      for (let k = 0; k < KEY_ORDER.length; k++) {
+        const [name] = KEY_ORDER[k]!;
+        o[j + k] = env.held[name] ? 1 : 0;
+        o[j + KEY_ORDER.length + k] = env.minRepressTicks > 0 ? Math.min(1, env.repressCooldown[k]! / denom) : 0;
+      }
+      j += KEY_ORDER.length * 2; // 96
+      o[j++] = Math.min(1, Math.max(0, (Number(v.runtime.driftLifecycleB50) || 0) / 0.5));
+      o[j++] = phase === 2 ? Math.min(1, Math.max(0, (Number(v.runtime.driftLifecycleB44) || 0) / 0.5)) : 0;
+      o[j++] = (phase === 3 || phase === 4) && v.runtime.dualBoosterState === 8 ? 1 : 0;
+      const normalBoostMs = Math.max(1, Number(v.tuning.normalBoosterTime) || 3000);
+      o[j++] = (phase === 3 || phase === 4)
+        ? Math.max(0, Math.min(1, 1 - (Number(v.runtime.stateRemainingMs) || 0) / normalBoostMs)) : 0;
+      o[j++] = this.alongTrackSpeedMs() / 80;
+      o[j++] = Math.max(-2, Math.min(2, Number(v.runtime.tireEnvelope) || 0));
+      let s = this.section, walked = 0;
+      for (const targetStep of PRO_FAR_GATE_STEPS) {
+        while (walked < targetStep) {
+          s = this.shortcutPreferred.get(s) ?? this.info.next[s]!;
+          walked++;
+        }
+        const gate = this.info.gateOut[s]!, dx = gate.c.x - p.x, dz = gate.c.z - p.z;
+        o[j++] = Math.max(-4, Math.min(4, (dx * fx + dz * fz) / 250));
+        o[j++] = Math.max(-4, Math.min(4, (dx * rx + dz * rz) / 250));
+        o[j++] = Math.max(-2, Math.min(2, (gate.c.y - p.y) / 50));
+        o[j++] = gate.n.x * fx + gate.n.z * fz;
+        o[j++] = gate.n.x * rx + gate.n.z * rz;
+      }
+    }
     return below;
   }
 }

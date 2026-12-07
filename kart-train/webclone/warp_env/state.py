@@ -538,6 +538,7 @@ class WarpSimState:
         route: RouteGpuData,
         assets: WarpTrackAssets,
         device: str = "cuda:0",
+        min_repress_ticks: int = 0,
     ):
         self.B = int(num_envs)
         self.device = device
@@ -545,6 +546,7 @@ class WarpSimState:
         self.route = route
         self.assets = assets
         self.tuning = build_vehicle_tuning(assets)
+        self.min_repress_ticks = max(0, int(min_repress_ticks))
 
         B = self.B
         # Body & basis
@@ -624,6 +626,7 @@ class WarpSimState:
 
         # Input accumulator & snapshot
         self.held_mask = wp.zeros(B, dtype=wp.int32, device=device)
+        self.repress_cd = wp.zeros((7, B), dtype=wp.int32, device=device)
         self.acc_left = wp.zeros(B, dtype=wp.int32, device=device)
         self.acc_right = wp.zeros(B, dtype=wp.int32, device=device)
         self.acc_raw_drift = wp.zeros(B, dtype=wp.int32, device=device)

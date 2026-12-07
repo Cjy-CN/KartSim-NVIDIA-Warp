@@ -280,7 +280,7 @@ class Worker:
             self.close()
             raise SystemExit(f"env server did not start (track {track}); run it by hand with mode 'bench' to see why")
         self.n, self.obs_dim, self.n_actions, self.lap_length = struct.unpack("<iiif", header[4:])
-        if self.obs_dim != 82:
+        if self.obs_dim not in (82, 137):
             self.close()
             raise SystemExit("env server observation version differs from this task; refresh the training package")
         if self.n_actions < steer_choices * 24:

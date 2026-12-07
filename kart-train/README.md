@@ -104,6 +104,29 @@ python webclone/warp_env/bench_audit.py
 
 > 含 21 个移动机关的复杂动态障碍赛道 `factory_I07`（`B=512, K=32`）同样运行在全显存闭环内，实测吞吐 **`30,270 dec/s`**（显存 `159.6 MB`）。首次在某张赛道上启用 Warp 时会自动从 `client/` 导出一次二进制赛道资产缓存至 `kart-train/.cache/`，之后直接毫秒级复用。
 
+### Pro 单车单图冲榜网络与自适应多阶段训练器（`pro_model.py` / `train_pro.py` / `run_pro_adaptive.py`）
+
+针对高难赛道极限刷榜与真人可学合规指法（如 `pirate_R01` 海盗绝壁海湾 `#1587` 疾影 迅），`webclone/rl/` 内置了基于 Warp GPU + Node 权威评测的 **Pro 单车单图专用架构**：
+
+- **网络结构（`webclone/rl/pro_model.py`）**：
+  - **137 维扩展观测 + `16×53` 时序滑动窗口**（含 7 键实时按住状态与剩余冷却比例、漂移生命周期 `b50/b44`、手动双喷窗口 `dualState==8`、赛道切向速度、轮胎抓地包络，以及 `1..5` 近距 + `[6, 8, 10, 13, 16, 20, 25]` 远距共 12 级多尺度路门前瞻）。
+  - **非对称时空残差网络 `ProPolicy`（共 `5.90M` 参数）**：推理端 `Actor` 仅 `1.64M` 参数（因果膨胀 `Conv1d` + 空间路门编码 + `512` 维 `ResMLP`），训练端 `Critic` `4.26M` 参数（`768` 维双折扣率 Twin-Gamma `[V_short(0.995), V_long(0.9992)]` 价值头）。
+  - **严格 `>= 160 ms`（10 拍）单键松开→重按冷却门控 + 原生手动双喷（`dualBoost="keys"`）**：同时在物理环境层（Warp `k0_frame_begin_kernel` 与 Node `KartEnv`）和策略采样分布掩码层（`build_valid_logit_mask`）双向硬约束，零高频连点违规。
+- **训练与多阶段自适应调度脚本**：
+  - `webclone/rl/train_pro.py`：支持 `--env-backend {auto,warp,node}`、`ProRolloutGraphRunner` CUDA Graph（`K=32`）、无需重捕 CUDA Graph 的在线 PBRS 动能与动态剩余里程氮气封顶塑形（`usableCap = remMetres / 215m`），以及每轮定时走 Node V8 权威环境导出 `.ksv` 与 `best_fingering.json` 并自动校验 `>= 150 ms` 重按合规性。在 A100 上 `B=4096` 采样吞吐超 **`222,000 dec/s`**（`B=2048` 全链路含反向传播训练吞吐 **`100,000+ dec/s`**）。
+  - `webclone/rl/run_pro_adaptive.py`：平台期感知的多阶段余弦退火自动控制器。首次无 `best.pt` 时自动运行课程热身（`bootstrap`），随后从 `best.pt` 循环切换三组互补的 2 小时精调阶段（`apex_curb_explorer_2h` → `ultra_precision_polish_2h` → `kinetic_speed_maximizer_2h`），检测到连续评测增益趋缓时自动无缝切入下一阶段。
+
+```powershell
+# 1. 一键启动多阶段自适应单车单图冲榜训练（自动使用 Warp GPU B=2048 + Node 权威评测）
+python webclone/rl/run_pro_adaptive.py --map pirate_R01 --kart 1587 --warp-envs 2048
+
+# 2. 直接调用单阶段 Pro 训练器（支持 --resume 从 best.pt / last.pt 续训）
+python webclone/rl/train_pro.py --map pirate_R01 --kart 1587 --name pirate_R01_k1587_pro --env-backend warp --warp-envs 2048 --rollout 256 --minibatch 16384 --resume
+
+# 3. 加载 best.pt 在原版 Node 权威物理中跑单局计时赛并导出 .ksv 与标准指法 .json
+python webclone/rl/train_pro.py --map pirate_R01 --kart 1587 --name pirate_R01_k1587_pro --race --ksv best.ksv --trajectory best_fingering.json
+```
+
 ## 快速开始（Windows）
 
 1. 下载最新代码包并解压。

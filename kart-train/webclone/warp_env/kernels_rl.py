@@ -44,8 +44,10 @@ from .state import (
     I_CHARGER_EXPIRY_MS,
     I_CHARGER_PENDING,
     I_CURRENT_UPDATE_MS,
+    I_DUAL_STATE,
     I_MOTION_MODE,
     I_PHYSICS_STATE,
+    I_STATE_REM_MS,
     KEY_BOOST,
     KEY_DOWN,
     KEY_DRIFT,
@@ -58,11 +60,14 @@ from .state import (
     NUM_I32_SLOTS,
     N_CACHED_DISPLAY_KMH,
     N_COMMITTED_GAUGE,
+    N_DRIFT_B44,
+    N_DRIFT_B50,
     N_INSTANT_GAUGE,
     N_LOCAL_FWD_SPEED,
     N_LOCAL_RIGHT_SPEED,
     N_PENDING_GAUGE,
     N_STEERING_ANGLE,
+    N_TIRE_ENVELOPE,
     RouteGpuData,
     VehicleTuning,
     WarpSimState,
@@ -82,6 +87,8 @@ MISSING_GROUND_GRACE_TICKS = wp.constant(120)
 PENALTY_TICKS = wp.constant(2.0)
 ROUTE_REWIND_M = wp.constant(20.0)
 OBS_DIM_FULL = 82
+RL_OBS_DIM = 82
+PRO_OBS_DIM_FULL = 137
 
 # Outcome codes matching kartrl.ts OUTCOME
 OUT_RUNNING = wp.constant(0)
@@ -118,6 +125,9 @@ class RlConfig:
     shortcut_reward: float
     shortcut_penalty: float
     shortcut_practice: float
+    pro_obs: int
+    min_repress_ticks: int
+    shaping_gamma: float
     has_ksv_ref: int
     ksv_time_reward: float
     ksv_route_reward: float
@@ -178,6 +188,9 @@ def build_rl_config(route: RouteGpuData, opts: dict[str, Any], ksv_data: dict[st
     c.shortcut_reward = float(opts.get("shortcut_reward", 0.0))
     c.shortcut_penalty = float(opts.get("shortcut_penalty", 0.0))
     c.shortcut_practice = float(opts.get("shortcut_practice", 0.0))
+    c.pro_obs = 1 if opts.get("pro_obs", False) else 0
+    c.min_repress_ticks = max(0, int(opts.get("min_repress_ticks", 0)))
+    c.shaping_gamma = float(opts.get("shaping_gamma", 0.9992))
 
     if ksv_data is not None:
         c.has_ksv_ref = 1
@@ -230,6 +243,16 @@ class WarpRlState:
         ksv_path = str(opts.get("ksv_reference") or "").strip()
         ksv_data = load_ksv_reference_arrays(ksv_path) if ksv_path else None
         self.cfg = build_rl_config(sim.route, opts, ksv_data)
+
+        # Live CUDA-Graph-safe curriculum weights: [gauge_reward, time_penalty, kinetic_shaping, nitro_shaping]
+        init_dyn = np.array([
+            float(opts.get("gauge_reward", 0.0)),
+            float(opts.get("time_penalty", 0.0)),
+            float(opts.get("kinetic_shaping", 0.0)),
+            float(opts.get("nitro_shaping", 0.0)),
+        ], dtype=np.float32)
+        self.dyn_weights = wp.array(init_dyn, dtype=wp.float32, device=dev)
+        self.rl_shaping_pot = wp.zeros(B, dtype=wp.float32, device=dev)
 
         def _f32_arr(data, fallback=1):
             a = np.ascontiguousarray(data, dtype=np.float32) if data is not None and len(data) > 0 else np.zeros(fallback, dtype=np.float32)
@@ -387,6 +410,77 @@ def _finish_context(
     if not wp.isfinite(fb):
         fb = 0.0
     return wp.vec2(float(last), wp.max(0.0, fb) * float(wp.max(1, laps - lap + 1)))
+
+
+@wp.func
+def _along_track_speed_ms(
+    sec: int,
+    vel_v: wp.vec3,
+    gate_in_c: wp.array(dtype=wp.vec3),
+    gate_out_c: wp.array(dtype=wp.vec3),
+    gate_out_n: wp.array(dtype=wp.vec3),
+) -> float:
+    gi = gate_in_c[sec]
+    go = gate_out_c[sec]
+    dx = go[0] - gi[0]
+    dy = go[1] - gi[1]
+    dz = go[2] - gi[2]
+    ln = wp.sqrt(dx * dx + dy * dy + dz * dz)
+    if ln < 1.0e-3:
+        gn = gate_out_n[sec]
+        dx = gn[0]
+        dy = gn[1]
+        dz = gn[2]
+        ln = wp.sqrt(dx * dx + dy * dy + dz * dz)
+        if ln == 0.0:
+            ln = 1.0
+    va = (vel_v[0] * dx + vel_v[1] * dy + vel_v[2] * dz) / ln
+    if not wp.isfinite(va):
+        va = 0.0
+    return wp.clamp(va, -20.0, 100.0)
+
+
+@wp.func
+def _compute_shaping_potential(
+    e: int,
+    kin_w: float,
+    nit_w: float,
+    cfg: RlConfig,
+    tuning: VehicleTuning,
+    rl_sec: int,
+    vel_v: wp.vec3,
+    num: wp.array2d(dtype=float),
+    i32: wp.array2d(dtype=int),
+    nitro: wp.array(dtype=int),
+    boost_time: wp.array(dtype=float),
+    route_sec: int,
+    route_lap: int,
+    route_local_d: float,
+    gate_in_c: wp.array(dtype=wp.vec3),
+    gate_out_c: wp.array(dtype=wp.vec3),
+    gate_out_n: wp.array(dtype=wp.vec3),
+    finish_reg: wp.array(dtype=float),
+    finish_fin: wp.array(dtype=float),
+) -> float:
+    if kin_w == 0.0 and nit_w == 0.0:
+        return 0.0
+    va = _along_track_speed_ms(rl_sec, vel_v, gate_in_c, gate_out_c, gate_out_n)
+    kin = kin_w * (va * wp.abs(va)) / 50.0
+    if nit_w == 0.0:
+        return kin
+    fc = _finish_context(route_sec, route_lap, route_local_d, cfg.laps, cfg.finish_first, finish_reg, finish_fin)
+    last = fc[0]
+    rem_m = fc[1]
+    nb_ms = float(tuning.normal_booster_time) if tuning.normal_booster_time > 0 else 3000.0
+    b_dur_s = wp.max(0.5, nb_ms / 1000.0)
+    ps = i32[I_PHYSICS_STATE, e]
+    act_frac = wp.clamp(boost_time[e] / b_dur_s, 0.0, 1.2) if (ps == 3 or ps == 4 or ps == 10) else 0.0
+    gmax = wp.max(tuning.drift_max_gauge, 1.0)
+    bgauge = wp.min(gmax, num[N_COMMITTED_GAUGE, e] + num[N_PENDING_GAUGE, e]) / gmax
+    raw_units = float(nitro[e]) + 0.85 * wp.min(bgauge, 1.0) + 0.75 * act_frac
+    usable_cap = wp.max(0.0, rem_m / 215.0) if last > 0.5 else 4.0
+    res = nit_w * wp.min(raw_units, usable_cap)
+    return kin + res
 
 
 @wp.func
@@ -752,11 +846,15 @@ def _write_obs_non_lidar(
     rl_prev_exceed: wp.array(dtype=float),
     rl_speed_kmh: wp.array(dtype=float),
     next_sec: wp.array(dtype=int),
+    shortcut_pref: wp.array(dtype=int),
+    gate_in_c: wp.array(dtype=wp.vec3),
     gate_out_c: wp.array(dtype=wp.vec3),
     gate_out_n: wp.array(dtype=wp.vec3),
     jump_hint: wp.array(dtype=float),
     finish_reg: wp.array(dtype=float),
     finish_fin: wp.array(dtype=float),
+    held_mask: wp.array(dtype=int),
+    repress_cd: wp.array2d(dtype=int),
     obs_out: wp.array2d(dtype=float),
 ):
     p = pos[e]
@@ -838,13 +936,63 @@ def _write_obs_non_lidar(
         obs_out[e, base_i + 2] = wp.clamp((gc[1] - p[1]) / 30.0, -2.0, 2.0)
         obs_out[e, base_i + 3] = gn[0] * fx + gn[2] * fz
         obs_out[e, base_i + 4] = gn[0] * rx + gn[2] * rz
-        s = next_sec[s]
+        sp = shortcut_pref[s] if cfg.pro_obs != 0 else -1
+        s = sp if sp >= 0 else next_sec[s]
 
     fc = _finish_context(
         route_sec[e], route_lap[e], route_local_d[e], cfg.laps, cfg.finish_first, finish_reg, finish_fin,
     )
     obs_out[e, 80] = fc[0]
     obs_out[e, 81] = fc[1] / 1000.0
+
+    if cfg.pro_obs != 0:
+        hm_cur = held_mask[e]
+        cd_denom = float(cfg.min_repress_ticks if cfg.min_repress_ticks > 1 else 1)
+        for k in range(7):
+            obs_out[e, 82 + k] = 1.0 if (hm_cur & (1 << k)) != 0 else 0.0
+            obs_out[e, 89 + k] = wp.min(1.0, float(repress_cd[k, e]) / cd_denom) if cfg.min_repress_ticks > 0 else 0.0
+        obs_out[e, 96] = wp.clamp(num[N_DRIFT_B50, e] / 0.5, 0.0, 1.0)
+        obs_out[e, 97] = wp.clamp(num[N_DRIFT_B44, e] / 0.5, 0.0, 1.0) if ps == 2 else 0.0
+        obs_out[e, 98] = 1.0 if ((ps == 3 or ps == 4) and i32[I_DUAL_STATE, e] == 8) else 0.0
+        nb_ms = float(tuning.normal_booster_time) if tuning.normal_booster_time > 0 else 3000.0
+        if nb_ms < 1.0:
+            nb_ms = 1.0
+        obs_out[e, 99] = wp.clamp(1.0 - float(i32[I_STATE_REM_MS, e]) / nb_ms, 0.0, 1.0) if (ps == 3 or ps == 4) else 0.0
+        obs_out[e, 100] = _along_track_speed_ms(sec, vel[e], gate_in_c, gate_out_c, gate_out_n) / 80.0
+        obs_out[e, 101] = wp.clamp(num[N_TIRE_ENVELOPE, e], -2.0, 2.0)
+
+        # Far-field gates PRO_FAR_GATE_STEPS = [6, 8, 10, 13, 16, 20, 25]
+        # Note: after the 5-gate loop above, `s` is already at step 5 from `sec`!
+        sf = s
+        walked = int(5)
+        for fg in range(7):
+            target_step = 6
+            if fg == 1:
+                target_step = 8
+            elif fg == 2:
+                target_step = 10
+            elif fg == 3:
+                target_step = 13
+            elif fg == 4:
+                target_step = 16
+            elif fg == 5:
+                target_step = 20
+            elif fg == 6:
+                target_step = 25
+            while walked < target_step:
+                sp2 = shortcut_pref[sf]
+                sf = sp2 if sp2 >= 0 else next_sec[sf]
+                walked += 1
+            gc2 = gate_out_c[sf]
+            gn2 = gate_out_n[sf]
+            dx2 = gc2[0] - p[0]
+            dz2 = gc2[2] - p[2]
+            bi2 = 102 + fg * 5
+            obs_out[e, bi2 + 0] = wp.clamp((dx2 * fx + dz2 * fz) / 250.0, -4.0, 4.0)
+            obs_out[e, bi2 + 1] = wp.clamp((dx2 * rx + dz2 * rz) / 250.0, -4.0, 4.0)
+            obs_out[e, bi2 + 2] = wp.clamp((gc2[1] - p[1]) / 50.0, -2.0, 2.0)
+            obs_out[e, bi2 + 3] = gn2[0] * fx + gn2[2] * fz
+            obs_out[e, bi2 + 4] = gn2[0] * rx + gn2[2] * rz
 
 
 # ---------------------------------------------------------------------------
@@ -988,6 +1136,7 @@ def rl_post_frame_kernel(
     speed_slots: wp.array2d(dtype=int),
     speed_slot_disabled: wp.array2d(dtype=int),
     held_mask: wp.array(dtype=int),
+    repress_cd: wp.array2d(dtype=int),
     acc_left: wp.array(dtype=int),
     acc_right: wp.array(dtype=int),
     acc_raw_drift: wp.array(dtype=int),
@@ -1203,6 +1352,7 @@ def rl_post_frame_kernel(
         else:
             rp = frame_pos[f0]
             rf = frame_fwd[f0]
+            was_hm = held_mask[e]
             _reset_vehicle_to_practice_base(
                 e, rp, rf, pra_gravity, tpl_pra_num, tpl_pra_i32, tpl_pra_flg, pra_speed_slots,
                 pos, prev_pos, vel, ang, right, fwd, up, gravity, special_n, staged_f, staged_t,
@@ -1215,6 +1365,11 @@ def rl_post_frame_kernel(
                 last_phys_state, low_speed_reset_at, team_q_len, state_drifting, drift_time, drift_dir,
                 boost_time, nitro, rail_has_frame, active_rail_id, rail_rel_0, rail_rel_1, rail_rel_2,
             )
+            if cfg.min_repress_ticks > 0:
+                cd_floor = wp.max(0, cfg.min_repress_ticks - 1)
+                for k in range(7):
+                    if (was_hm & (1 << k)) != 0 and repress_cd[k, e] < cd_floor:
+                        repress_cd[k, e] = cd_floor
             # Restore route lap/comp_d/dist (localDistance becomes 0 from warpRouteToSection, distance restored!)
             route_sec[e] = sec
             route_lap[e] = lap
@@ -1420,6 +1575,7 @@ def rl_decision_end_and_obs_kernel(
     gate_out_c: wp.array(dtype=wp.vec3),
     gate_out_n: wp.array(dtype=wp.vec3),
     next_sec: wp.array(dtype=int),
+    shortcut_pref: wp.array(dtype=int),
     chord: wp.array(dtype=float),
     branch_metres: wp.array(dtype=float),
     sec_dist: wp.array(dtype=float),
@@ -1457,6 +1613,8 @@ def rl_decision_end_and_obs_kernel(
     route_local_d: wp.array(dtype=float),
     route_dist: wp.array(dtype=float),
     rescues: wp.array(dtype=int),
+    held_mask: wp.array(dtype=int),
+    repress_cd: wp.array2d(dtype=int),
     # RL state
     dec_steer: wp.array(dtype=int),
     dec_accel: wp.array(dtype=int),
@@ -1505,6 +1663,8 @@ def rl_decision_end_and_obs_kernel(
     exc_peak_kmh: wp.array(dtype=float),
     ksv_anchor_ms: wp.array(dtype=float),
     ksv_anchor_race_ms: wp.array(dtype=float),
+    dyn_weights: wp.array(dtype=float),
+    rl_shaping_pot: wp.array(dtype=float),
     # Outputs
     obs_out: wp.array2d(dtype=float),
     final_obs_out: wp.array2d(dtype=float),
@@ -1626,12 +1786,13 @@ def rl_decision_end_and_obs_kernel(
                 closeness = 2.0 * wp.exp(-(dist_ln * dist_ln) / 32.0) - 1.0
                 reward = reward + REWARD_PER_M * cfg.ksv_route_reward * ai_delta * closeness
 
-    # Gauge reward
-    if cfg.gauge_reward != 0.0:
+    # Gauge reward (live-annealable via dyn_weights[0])
+    gauge_r = dyn_weights[0]
+    if gauge_r != 0.0:
         gmax = wp.max(tuning.drift_max_gauge, 1.0)
         g_now = wp.min(1.0, wp.min(gmax, num[N_COMMITTED_GAUGE, e] + num[N_PENDING_GAUGE, e]) / gmax)
         b_now = nitro[e]
-        reward = reward + REWARD_PER_M * cfg.gauge_reward * ((g_now - rl_gauge[e]) + float(wp.max(0, b_now - rl_boosters[e])))
+        reward = reward + REWARD_PER_M * gauge_r * ((g_now - rl_gauge[e]) + float(wp.max(0, b_now - rl_boosters[e])))
         rl_gauge[e] = g_now
         rl_boosters[e] = b_now
 
@@ -1682,19 +1843,20 @@ def rl_decision_end_and_obs_kernel(
         rl_best[e] = pot
         rl_best_step[e] = steps
 
-    # Write 0..57 & 80..81 into obs_out (58..79 already filled by RayGrid lidar)
+    # Write 0..57, 80..81 (& 82..136 when pro_obs) into obs_out (58..79 already filled by RayGrid lidar)
     _write_obs_non_lidar(
         e, cfg, tuning, pos, vel, ang, right, fwd, ground_y, num, i32, flg,
         state_drifting, drift_time, drift_dir, nitro, boost_time, clock_now_ms, start_at_ms,
         route_sec, route_lap, route_local_d, rl_section, rl_official, rl_wall,
         rl_prev_steer, rl_prev_accel, rl_prev_drift, rl_prev_boost, rl_prev_exceed, rl_speed_kmh,
-        next_sec, gate_out_c, gate_out_n, jump_hint, finish_reg, finish_fin, obs_out,
+        next_sec, shortcut_pref, gate_in_c, gate_out_c, gate_out_n,
+        jump_hint, finish_reg, finish_fin, held_mask, repress_cd, obs_out,
     )
 
     mg = 0 if below_frac[e] <= 1.0 else (rl_missing_ground[e] + 1)
     rl_missing_ground[e] = mg
 
-    # 6-outcome termination priority (kartrl.ts:558-583)
+    # 6-outcome termination priority (kartrl.ts:624-648)
     ended = rl_ended[e]
     outcome = OUT_RUNNING
     done = int(0)
@@ -1730,6 +1892,27 @@ def rl_decision_end_and_obs_kernel(
         outcome = OUT_TRUNCATED
         done = 2
 
+    # Pro time penalty & PBRS kinetic/nitro shaping (kartrl.ts:649-664)
+    time_p = dyn_weights[1]
+    if time_p != 0.0:
+        reward = reward - REWARD_PER_M * time_p * float(cfg.repeat) * 0.016
+    kin_w = dyn_weights[2]
+    nit_w = dyn_weights[3]
+    if kin_w != 0.0 or nit_w != 0.0:
+        next_phi = _compute_shaping_potential(
+            e, kin_w, nit_w, cfg, tuning, sec, vel[e], num, i32, nitro, boost_time,
+            route_sec[e], route_lap[e], route_local_d[e],
+            gate_in_c, gate_out_c, gate_out_n, finish_reg, finish_fin,
+        )
+        if rescued != 0:
+            rl_shaping_pot[e] = next_phi
+        elif done == 1 and outcome != OUT_FINISHED:
+            reward = reward + REWARD_PER_M * (-rl_shaping_pot[e])
+            rl_shaping_pot[e] = 0.0
+        else:
+            reward = reward + REWARD_PER_M * (cfg.shaping_gamma * next_phi - rl_shaping_pot[e])
+            rl_shaping_pot[e] = next_phi
+
     rl_outcome[e] = outcome
     rew_out[e] = reward
     done_out[e] = done
@@ -1741,7 +1924,8 @@ def rl_decision_end_and_obs_kernel(
     tail_out[e, 5] = float(rl_race_ms[e])
 
     if done != 0:
-        for k in range(82):
+        obs_d = PRO_OBS_DIM_FULL if cfg.pro_obs != 0 else RL_OBS_DIM
+        for k in range(obs_d):
             final_obs_out[e, k] = obs_out[e, k]
         reset_mask[e] = 1
         wp.atomic_add(stat_ep_count, 0, 1)
@@ -1828,6 +2012,8 @@ def rl_auto_reset_kernel(
     gate_out_n: wp.array(dtype=wp.vec3),
     chord: wp.array(dtype=float),
     branch_metres: wp.array(dtype=float),
+    finish_reg: wp.array(dtype=float),
+    finish_fin: wp.array(dtype=float),
     starts_sec: wp.array(dtype=int),
     starts_pos: wp.array(dtype=wp.vec3),
     starts_fwd: wp.array(dtype=wp.vec3),
@@ -1872,6 +2058,7 @@ def rl_auto_reset_kernel(
     speed_slots: wp.array2d(dtype=int),
     speed_slot_disabled: wp.array2d(dtype=int),
     held_mask: wp.array(dtype=int),
+    repress_cd: wp.array2d(dtype=int),
     acc_left: wp.array(dtype=int),
     acc_right: wp.array(dtype=int),
     acc_raw_drift: wp.array(dtype=int),
@@ -1952,6 +2139,8 @@ def rl_auto_reset_kernel(
     ksv_anchor_ms: wp.array(dtype=float),
     ksv_anchor_race_ms: wp.array(dtype=float),
     sc_awarded_lap: wp.array2d(dtype=int),
+    dyn_weights: wp.array(dtype=float),
+    rl_shaping_pot: wp.array(dtype=float),
 ):
     e = wp.tid()
     if force_mode == 0 and reset_mask[e] == 0:
@@ -1974,6 +2163,8 @@ def rl_auto_reset_kernel(
     race_ms[e] = 0
     rescues[e] = 0
     taps[e] = 0
+    for k in range(7):
+        repress_cd[k, e] = 0
 
     if official != 0:
         pos[e] = off_pos
@@ -2193,6 +2384,11 @@ def rl_auto_reset_kernel(
     rl_last_race_ms[e] = clock_now_ms[e] - start_at_ms[e]
     for si in range(cfg.num_sections):
         sc_awarded_lap[e, si] = -999
+    rl_shaping_pot[e] = _compute_shaping_potential(
+        e, dyn_weights[2], dyn_weights[3], cfg, tuning, sec, vel[e], num, i32, nitro, boost_time,
+        route_sec[e], route_lap[e], route_local_d[e],
+        gate_in_c, gate_out_c, gate_out_n, finish_reg, finish_fin,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2329,11 +2525,15 @@ def rl_write_obs_masked_kernel(
     rl_prev_exceed: wp.array(dtype=float),
     rl_speed_kmh: wp.array(dtype=float),
     next_sec: wp.array(dtype=int),
+    shortcut_pref: wp.array(dtype=int),
+    gate_in_c: wp.array(dtype=wp.vec3),
     gate_out_c: wp.array(dtype=wp.vec3),
     gate_out_n: wp.array(dtype=wp.vec3),
     jump_hint: wp.array(dtype=float),
     finish_reg: wp.array(dtype=float),
     finish_fin: wp.array(dtype=float),
+    held_mask: wp.array(dtype=int),
+    repress_cd: wp.array2d(dtype=int),
     obs_out: wp.array2d(dtype=float),
 ):
     e = wp.tid()
@@ -2344,13 +2544,79 @@ def rl_write_obs_masked_kernel(
         state_drifting, drift_time, drift_dir, nitro, boost_time, clock_now_ms, start_at_ms,
         route_sec, route_lap, route_local_d, rl_section, rl_official, rl_wall,
         rl_prev_steer, rl_prev_accel, rl_prev_drift, rl_prev_boost, rl_prev_exceed, rl_speed_kmh,
-        next_sec, gate_out_c, gate_out_n, jump_hint, finish_reg, finish_fin, obs_out,
+        next_sec, shortcut_pref, gate_in_c, gate_out_c, gate_out_n,
+        jump_hint, finish_reg, finish_fin, held_mask, repress_cd, obs_out,
+    )
+
+
+@wp.kernel
+def rl_update_reward_weights_kernel(
+    gauge_r: float,
+    time_p: float,
+    kin_w: float,
+    nit_w: float,
+    cfg: RlConfig,
+    tuning: VehicleTuning,
+    rl_section: wp.array(dtype=int),
+    vel: wp.array(dtype=wp.vec3),
+    num: wp.array2d(dtype=float),
+    i32: wp.array2d(dtype=int),
+    nitro: wp.array(dtype=int),
+    boost_time: wp.array(dtype=float),
+    route_sec: wp.array(dtype=int),
+    route_lap: wp.array(dtype=int),
+    route_local_d: wp.array(dtype=float),
+    gate_in_c: wp.array(dtype=wp.vec3),
+    gate_out_c: wp.array(dtype=wp.vec3),
+    gate_out_n: wp.array(dtype=wp.vec3),
+    finish_reg: wp.array(dtype=float),
+    finish_fin: wp.array(dtype=float),
+    dyn_weights: wp.array(dtype=float),
+    rl_shaping_pot: wp.array(dtype=float),
+):
+    e = wp.tid()
+    if e == 0:
+        dyn_weights[0] = gauge_r
+        dyn_weights[1] = time_p
+        dyn_weights[2] = kin_w
+        dyn_weights[3] = nit_w
+    rl_shaping_pot[e] = _compute_shaping_potential(
+        e, kin_w, nit_w, cfg, tuning, rl_section[e], vel[e], num, i32, nitro, boost_time,
+        route_sec[e], route_lap[e], route_local_d[e],
+        gate_in_c, gate_out_c, gate_out_n, finish_reg, finish_fin,
     )
 
 
 # ---------------------------------------------------------------------------
 # High-level RL Launch Helpers
 # ---------------------------------------------------------------------------
+
+def launch_rl_update_reward_weights(
+    rl: WarpRlState,
+    gauge_reward: float,
+    time_penalty: float,
+    kinetic_shaping: float,
+    nitro_shaping: float,
+    stream=None,
+) -> None:
+    st = rl.sim
+    rt = st.route
+    wp.launch(
+        rl_update_reward_weights_kernel,
+        dim=st.B,
+        block_dim=128,
+        inputs=[
+            float(gauge_reward), float(time_penalty), float(kinetic_shaping), float(nitro_shaping),
+            rl.cfg, st.tuning,
+            rl.rl_section, st.vel, st.num, st.i32, st.nitro, st.boost_time,
+            st.route_sec, st.route_lap, st.route_local_d,
+            rt.gate_in_c, rt.gate_out_c, rt.gate_out_n, rt.finish_reg, rt.finish_fin,
+            rl.dyn_weights, rl.rl_shaping_pot,
+        ],
+        device=st.device,
+        stream=stream,
+    )
+
 
 def launch_rl_decode(rl: WarpRlState, act_5h_wp: wp.array, obs_wp: wp.array, stream=None) -> None:
     st = rl.sim
@@ -2394,7 +2660,7 @@ def launch_post_frame(rl: WarpRlState, run_rl_follow: int = 1, stream=None) -> N
             st.wheel_grounded, st.wheel_obs_hit, st.wheel_surf_code,
             st.wheel_road_factor, st.wheel_rail_id, st.wheel_cmd_kind,
             st.num, st.i32, st.flg, st.speed_slots, st.speed_slot_disabled,
-            st.held_mask, st.acc_left, st.acc_right, st.acc_raw_drift, st.acc_derived_drift,
+            st.held_mask, st.repress_cd, st.acc_left, st.acc_right, st.acc_raw_drift, st.acc_derived_drift,
             st.acc_drift_started, st.acc_fwd_src, st.acc_rev_src, st.acc_raw_steer,
             st.anim_state, st.anim_entered_at, st.anim_override, st.last_phys_state,
             st.low_speed_reset_at, st.team_q_len, st.state_drifting, st.drift_time, st.drift_dir,
@@ -2458,13 +2724,14 @@ def launch_rl_decision_end(
         inputs=[
             rl.cfg, st.tuning,
             rt.gate_in_c, rt.gate_in_n, rt.gate_out_c, rt.gate_out_n,
-            rt.next_sec, rt.chord, rt.branch_metres, rt.sec_dist, rt.jump_hint, rt.finish_reg, rt.finish_fin,
+            rt.next_sec, rt.shortcut_pref, rt.chord, rt.branch_metres, rt.sec_dist, rt.jump_hint, rt.finish_reg, rt.finish_fin,
             rl.ksv_times, rl.ksv_progress, rl.ksv_line_prog, rl.ksv_line_x, rl.ksv_line_z,
             rl.ksv_gap_lo, rl.ksv_gap_hi,
             st.pos, st.vel, st.ang, st.right, st.fwd, st.below_frac, st.ground_y,
             st.num, st.i32, st.flg, st.state_drifting, st.drift_time, st.drift_dir,
             st.nitro, st.boost_time, st.clock_now_ms, st.start_at_ms,
             st.route_sec, st.route_lap, st.route_local_d, st.route_dist, st.rescues,
+            st.held_mask, st.repress_cd,
             rl.dec_steer, rl.dec_accel, rl.dec_drift, rl.dec_boost, rl.dec_exceed,
             rl.rl_section, rl.rl_section_before, rl.rl_steps, rl.rl_outcome, rl.rl_official,
             rl.rl_wall, rl.rl_ended, rl.rl_race_ms, rl.rl_best_step, rl.rl_missing_ground,
@@ -2475,6 +2742,7 @@ def launch_rl_decision_end(
             rl.rl_last_route_dist, rl.rl_best_dist, rl.rl_creep_progress, rl.rl_gauge, rl.rl_shortcut_bonus,
             rl.exc_active, rl.exc_win, rl.exc_cd, rl.exc_start_kmh, rl.exc_peak_kmh,
             rl.ksv_anchor_ms, rl.ksv_anchor_race_ms,
+            rl.dyn_weights, rl.rl_shaping_pot,
             obs_wp, final_obs_wp, rew_wp, done_wp, tail_wp, rl.reset_mask,
             rl.stat_ep_count, rl.stat_outcomes, rl.stat_ep_m_sum, rl.stat_ep_s_sum,
         ],
@@ -2515,7 +2783,7 @@ def launch_rl_auto_reset(
             st.tpl_off_num, st.tpl_off_i32, st.tpl_off_flg,
             st.pra_gravity, st.tpl_pra_num, st.tpl_pra_i32, st.tpl_pra_flg, st.pra_speed_slots,
             rt.sec_length, rt.gate_in_c, rt.gate_in_n, rt.gate_out_c, rt.gate_out_n,
-            rt.chord, rt.branch_metres,
+            rt.chord, rt.branch_metres, rt.finish_reg, rt.finish_fin,
             rt.starts_sec, rt.starts_pos, rt.starts_fwd, rt.sc_starts_sec, rt.sc_starts_pos, rt.sc_starts_fwd,
             st.rng_state, rl.reset_mask, rl.reset_is_official,
             st.pos, st.prev_pos, st.vel, st.ang, st.right, st.fwd, st.up,
@@ -2526,7 +2794,7 @@ def launch_rl_auto_reset(
             st.wheel_grounded, st.wheel_obs_hit, st.wheel_surf_code,
             st.wheel_road_factor, st.wheel_rail_id, st.wheel_cmd_kind,
             st.num, st.i32, st.flg, st.speed_slots, st.speed_slot_disabled,
-            st.held_mask, st.acc_left, st.acc_right, st.acc_raw_drift, st.acc_derived_drift,
+            st.held_mask, st.repress_cd, st.acc_left, st.acc_right, st.acc_raw_drift, st.acc_derived_drift,
             st.acc_drift_started, st.acc_fwd_src, st.acc_rev_src, st.acc_raw_steer,
             st.anim_state, st.anim_entered_at, st.anim_override, st.last_phys_state,
             st.clock_now_ms, st.start_at_ms, st.low_speed_reset_at, st.taps, st.team_q_len,
@@ -2543,6 +2811,7 @@ def launch_rl_auto_reset(
             rl.rl_last_route_dist, rl.rl_best_dist, rl.rl_creep_progress, rl.rl_gauge, rl.rl_shortcut_bonus,
             rl.exc_active, rl.exc_win, rl.exc_cd, rl.exc_start_kmh, rl.exc_peak_kmh,
             rl.ksv_anchor_ms, rl.ksv_anchor_race_ms, rl.sc_awarded_lap,
+            rl.dyn_weights, rl.rl_shaping_pot,
         ],
         device=st.device,
         stream=stream,
@@ -2589,7 +2858,9 @@ def launch_rl_auto_reset(
             rl.rl_section, rl.rl_official, rl.rl_wall,
             rl.rl_prev_steer, rl.rl_prev_accel, rl.rl_prev_drift, rl.rl_prev_boost, rl.rl_prev_exceed,
             rl.rl_speed_kmh,
-            rt.next_sec, rt.gate_out_c, rt.gate_out_n, rt.jump_hint, rt.finish_reg, rt.finish_fin,
+            rt.next_sec, rt.shortcut_pref, rt.gate_in_c, rt.gate_out_c, rt.gate_out_n,
+            rt.jump_hint, rt.finish_reg, rt.finish_fin,
+            st.held_mask, st.repress_cd,
             obs_wp,
         ],
         device=st.device,

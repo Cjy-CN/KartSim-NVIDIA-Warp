@@ -413,6 +413,8 @@ def k0_frame_begin_kernel(
     nitro: wp.array(dtype=int),
     boost_time: wp.array(dtype=float),
     drift_dir: wp.array(dtype=int),
+    min_repress_ticks: int,
+    repress_cd: wp.array2d(dtype=int),
 ):
     e = wp.tid()
     if active_in_decision[e] == 0 or done_code[e] != DONE_NONE:
@@ -439,6 +441,25 @@ def k0_frame_begin_kernel(
             )
             _arm_dual_booster(e, tuning, num, i32, flg)
             taps[e] = taps[e] + 1
+
+    # 1b. Optional per-key release-to-repress cooldown gate (kartenv.ts:554-566)
+    if min_repress_ticks > 0 and flg[F_RACE_MOTION_LOCKED, e] == 0:
+        eff_km = int(0)
+        for k in range(7):
+            bit = 1 << k
+            prev_h = 1 if (hm & bit) != 0 else 0
+            want = 1 if (km & bit) != 0 else 0
+            cd = repress_cd[k, e]
+            if prev_h == 0 and want != 0 and cd > 0:
+                want = 0
+            if want != prev_h and want == 0:
+                cd = min_repress_ticks
+            if want == 0 and cd > 0:
+                cd = cd - 1
+            repress_cd[k, e] = cd
+            if want != 0:
+                eff_km = eff_km | bit
+        km = eff_km
 
     # 2. Apply key edges in exact KEY_ORDER: up, down, left, right, drift, boost, exceed
     # (a) UP (Forward)
@@ -1065,6 +1086,7 @@ def launch_frame_begin(state: WarpSimState, keys_mask: wp.array, tick_ms: int = 
             state.wheel_grounded, state.wheel_obs_hit, state.wheel_surf_code,
             state.num, state.i32, state.flg, state.speed_slots, state.speed_slot_disabled,
             state.nitro, state.boost_time, state.drift_dir,
+            state.min_repress_ticks, state.repress_cd,
         ],
         device=state.device,
         stream=stream,
