@@ -24,8 +24,33 @@
 <div class="layout">
   <main id="main">
     <section class="card newTaskPage" id="newTaskPage" aria-labelledby="newTaskTitle">
-      <div class="newTaskHead"><div><h2 id="newTaskTitle">新建训练任务</h2><p id="newTaskLead">选好地图和车型后，直接在这里开始训练。</p></div><div class="newTaskTools"><button type="button" class="small" id="importModelButton" data-act="import-model">导入模型 · PT</button><span class="newTaskHint">默认入口 · 所有训练只在本机运行</span></div></div>
-      <div class="taskLevelBar">
+      <div class="newTaskHead"><div><h2 id="newTaskTitle">新建训练任务</h2><p id="newTaskLead">选好地图和车型后，直接在这里开始训练。</p></div><div class="newTaskTools"><button type="button" class="small" id="copyCliButton" data-act="cli-open" title="查看并复制当前模式对应的命令行后端训练命令">命令行 · CLI</button><button type="button" class="small" id="importModelButton" data-act="import-model">导入模型 · PT</button><button type="button" class="small" id="importBaseModelButton" data-act="import-base-model" hidden>导入底模 · PT</button><span class="newTaskHint">默认入口 · 所有训练只在本机运行</span></div></div>
+      <div class="trainModeBar" id="trainModeBar">
+        <div class="segmented trainModeSwitch" id="trainModeSwitch" role="group" aria-label="训练模式">
+          <button type="button" class="on" data-train-mode="single" aria-pressed="true" title="单张赛道 + 指定车辆、改装与飞宠的专项训练">单图专训</button>
+          <button type="button" data-train-mode="base" aria-pressed="false" title="批量多赛道、多车型、多改装预设与多飞宠联合预训练通用底模">底模训练（批量）</button>
+          <button type="button" data-train-mode="lora" aria-pressed="false" title="基于已训练或导入的底模，针对特定赛道/车辆/改装/飞宠做轻量 LoRA 微调">LoRA 微调</button>
+        </div>
+        <div class="modelStorageHint" id="modelStorageHint" aria-live="polite"></div>
+      </div>
+      <details class="modeStrategyBar" id="modeStrategyBar">
+        <summary><span><b>选型指南</b> · 单图专训 vs 底模训练 vs LoRA 微调怎么选？</span><small>点击展开完整策略建议</small></summary>
+        <div class="strategyGrid three">
+          <div class="strategyCard">
+            <div class="strategyHead"><span class="modeBadge">单图专训</span><b>零基础直练 / 离线网页 AI 司机</b></div>
+            <p>适合<b>尚无同规则底模</b>时单独攻克 1 张图，或需要导出 <code>mlp_82</code> / <code>mlp_82_wide</code> 到网页端“游戏本体 / AI 司机”实时开跑。从零学起一般需 1.5–4 小时。</p>
+          </div>
+          <div class="strategyCard">
+            <div class="strategyHead"><span class="modeBadge base">底模训练</span><b>跨赛道 · 跨世代车 · 飞宠通用先验</b></div>
+            <p>推荐选用 <b>Foundation Base (18.1M · 9464维原生双层 BEV)</b>（8GB 显存流畅运行；≥16GB 大规模选 <b>Foundation XL 56.6M</b>）。配 <b>6–16 张机制互补赛道 × 跨代代表车 × 原装+满改双锚点 × 无飞宠+3–5只代表飞宠</b> 联合预训练 4–24 小时，一次练成可复用底座。</p>
+          </div>
+          <div class="strategyCard">
+            <div class="strategyHead"><span class="modeBadge lora">LoRA 微调</span><b>日常冲榜 &amp; 新车/新飞宠极速迁移（首选）</b></div>
+            <p>已有同规则底模时的<b>主力方式</b>（通常 0.5–2 小时见效）。Foundation 底模单图冲榜选 <code>foundation_track</code>（自带 2 轮 Critic 暖机防崩塌）；换未见过的新世代车/改装/飞宠选 <code>foundation_full_adapt</code>；Pro/MLP 底模优先选 <code>actor_only</code>。</p>
+          </div>
+        </div>
+      </details>
+      <div class="taskLevelBar" id="taskLevelBar">
         <div class="segmented taskLevelSwitch" id="taskLevelSwitch" role="group" aria-label="训练设置模式">
           <button type="button" data-task-level="novice" aria-pressed="false" title="选图、选车、点一下：两段训练自动连着练">新手</button>
           <button type="button" class="on" data-task-level="simple" aria-pressed="true" title="第一步、第二步分开点">简单</button>
@@ -51,11 +76,11 @@
           <label class="taskConfigItem"><span>模式</span><select id="taskModeSelect" aria-label="模式" title="个人赛或组队赛；组队赛会启用组队加速物理"><option value="个人">个人</option></select></label>
           <label class="taskConfigItem"><span class="taskConfigLabel">速度版本<button type="button" class="taskHelp" data-act="speed-help-open" aria-label="查看速度版本说明" title="查看速度版本说明">?</button></span><select id="taskSpeedSelect" aria-label="速度版本" title="速度档位会同时影响训练物理、AI 司机和回放"></select></label>
           <label class="taskConfigItem"><span>操作频率</span><select id="taskFreqSelect" aria-label="操作频率" title="每拍决策覆盖的物理时间；越低越省算力，但越难跑细"></select></label>
-          <label class="taskConfigItem"><span>预留选项</span><select id="taskReserveSelect" aria-label="预留选项" title="暂未开放" disabled><option id="taskReserveValue" value="pending">待定</option></select></label>
+          <label class="taskConfigItem"><span>飞宠</span><select id="taskPetSelect" aria-label="飞宠" title="选择飞宠物理加成；无飞宠保持原车与改装物理"><option id="taskPetValue" value="0">无飞宠（默认）</option></select></label>
         </div>
         <div class="noviceSide" id="noviceSide" aria-label="训练时长与开始" hidden></div>
       </div>
-      <p class="taskDraftNote">模式、速度和操作频率都已参与派单与成绩隔离；车辆改装在“选车”里设置，同样参与隔离；预留选项暂未开放。</p>
+      <p class="taskDraftNote">模式、速度和操作频率都已参与派单与成绩隔离；车辆改装在“选车”里设置，飞宠支持 126 只实装物理飞宠，同样参与隔离。</p>
       <details class="noviceHelp" id="noviceHelp" hidden>
         <summary>第一次用？一分钟看懂</summary>
         <div class="noviceHelpBody">
@@ -70,6 +95,8 @@
       <section class="hint" id="hint"></section>
       <section id="train"><div class="taskLoading" role="status">正在读取本机训练状态…</div></section>
       <div id="customHome" hidden><section id="custom"></section></div>
+      <section id="baseModePanel" class="modeStudio" aria-label="底模批量训练工作台" hidden></section>
+      <section id="loraModePanel" class="modeStudio" aria-label="LoRA 微调工作台" hidden></section>
       <div class="taskPrimaryDock" id="taskPrimaryDock">
         <span class="taskPrimaryContext" id="taskPrimaryContext"><b>正在读取训练状态</b><span>稍等片刻</span></span>
         <span class="taskPrimaryActions" role="group" aria-label="开始训练">
@@ -141,6 +168,7 @@
   </main>
 </div>
 <input id="importModelFile" type="file" accept=".pt" hidden>
+<input id="importBaseModelFile" type="file" accept=".pt" hidden>
 <input id="importTrajectoryFile" type="file" accept=".json,application/json" hidden>
 <input id="spectateFilesInput" type="file" accept=".ksv,application/octet-stream" multiple hidden>
 <dialog id="analysisDialog" class="analysisDialog" aria-labelledby="analysisTitle">
@@ -246,6 +274,32 @@
   </div>
   <div class="appearanceDialogBody coachBody" id="coachBody"></div>
 </dialog>
+<dialog id="batchPickerDialog" class="pickerDialog batchPickerDialog" aria-labelledby="batchPickerTitle">
+  <div class="pickerDialogHeader">
+    <div><h2 id="batchPickerTitle">批量选择</h2><p id="batchPickerLead">勾选需要加入训练矩阵的项目</p></div>
+    <button type="button" class="small taskDialogClose" data-act="batch-picker-close" aria-label="关闭批量选择">×</button>
+  </div>
+  <div class="batchPickerBody">
+    <div class="batchPickerTools">
+      <input type="search" id="batchPickerSearch" placeholder="按名称、编号或属性关键词搜索…" aria-label="搜索候选项目" autocomplete="off">
+      <span class="dim" id="batchPickerCount"></span>
+      <button type="button" class="small" data-act="batch-picker-all">全选当前筛选</button>
+      <button type="button" class="small" data-act="batch-picker-clear">清空</button>
+    </div>
+    <div class="batchPickerList" id="batchPickerList"></div>
+    <div class="mapPickerFooter">
+      <button type="button" class="primary" data-act="batch-picker-confirm">确认应用</button>
+      <button type="button" data-act="batch-picker-close">取消</button>
+    </div>
+  </div>
+</dialog>
+<dialog id="cliPreviewDialog" class="analysisDialog cliPreviewDialog" aria-labelledby="cliPreviewTitle">
+  <div class="analysisHeader">
+    <div><h2 id="cliPreviewTitle">命令行后端训练接口（CLI）</h2><p>可在终端、脚本或无界面服务器直接执行，与网页共享同一套 models/ 与 output/ 目录结构。</p></div>
+    <button type="button" class="small taskDialogClose" data-act="cli-close" aria-label="关闭命令行预览">×</button>
+  </div>
+  <div class="analysisBody" id="cliPreviewBody"></div>
+</dialog>
 <div id="toasts"></div>
 
 <script src="/panel-core.js"></script>
@@ -255,6 +309,7 @@
 <script src="/panel-notes.js"></script>
 <script src="/panel-catalog.js"></script>
 <script src="/panel-task-setup.js"></script>
+<script src="/panel-modes.js"></script>
 <script src="/panel-novice.js"></script>
 <script src="/panel-coach.js"></script>
 <script src="/panel-replays.js"></script>

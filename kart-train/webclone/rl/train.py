@@ -31,7 +31,9 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+import flying_pet
 import kart_build
+import model_store
 import race_options
 import virtual_walls
 import warp_backend
@@ -43,7 +45,7 @@ HERE = Path(__file__).resolve().parent
 PACKED = (HERE / "env-server.mjs").exists()
 BENCH = HERE.parent / "bench"
 CLIENT = HERE if PACKED else HERE.parent / "KartSim-src" / "client"
-SOURCES = ["action-space.ts", "finish-context.ts", "kart-profile.ts", "kart-build.ts", "kartenv.ts", "kartrl.ts", "route-shortcuts.ts",
+SOURCES = ["action-space.ts", "finish-context.ts", "kart-profile.ts", "kart-build.ts", "flying-pet.ts", "kartenv.ts", "kartrl.ts", "foundation-sensors.ts", "route-shortcuts.ts",
            "stationary-roads.ts", "rail-config.ts", "exceed-reward.ts", "ray-grid.ts", "reverse-guard.ts",
            "ksv.ts", "ksv-info.ts",
            "ksv-graft.ts", "ksv-reference.ts", "ksv-merge.ts", "env-server.ts", "export-warp-assets.ts",
@@ -119,9 +121,9 @@ def kart_profile_digest(kart):
 def resume_configuration_error(previous, current):
     """Never carry a best time/optimizer state into a different kart, kart build or resource configuration."""
     # A checkpoint from before a field existed was made with that field's default.
-    fields = {"map": None, "kart": 0, "kart_build": "", "rules": None, "profile_digest": None}
+    fields = {"map": None, "kart": 0, "kart_build": "", "flying_pet": 0, "rules": None, "profile_digest": None}
     if any(previous.get(key, default) != current.get(key, default) for key, default in fields.items()):
-        return "车型、改装、地图或车辆资源配置已改变，不能沿用旧成绩续训；请用 --init 和新任务名接着练"
+        return "车型、改装、飞宠、地图或车辆资源配置已改变，不能沿用旧成绩续训；请用 --init 和新任务名接着练"
     return None
 
 
@@ -250,18 +252,19 @@ class Worker:
                 str(shortcut_penalty), str(shortcut_practice), str(int(shortcut_walls)),
                 str(race_options.booster(race[0])), str(race_options.speed(*race)), str(race[1]),
                 ksv_reference, str(ksv_time_reward), str(ksv_route_reward)]
-        # The kart's garage build travels with the race; the stock kart adds nothing to the argv.
+        # The kart's garage build and flying pet travel with the race; stock + no pet adds nothing to the argv.
         build = race_options.build_of(race)
-        if virtual_wall_file:
+        pet = race_options.pet_of(race)
+        if virtual_wall_file or build or pet:
             # Packs keep the wall JSON next to train.py, which is also the env
             # server's cwd; a relative path survives --sim-for.  The development
             # checkout runs env-server in the client folder, so it needs the
             # absolute path instead.
-            argv.append(Path(virtual_wall_file).name if PACKED else str(virtual_wall_file))
-        elif build:
-            argv.append("")
-        if build:
+            argv.append((Path(virtual_wall_file).name if PACKED else str(virtual_wall_file)) if virtual_wall_file else "")
+        if build or pet:
             argv.append(build)
+        if pet:
+            argv.append(str(pet))
         # A remote env process is the same env-server, started by `--sim-for` on another computer and reached over TCP.
         self.sock = remote
         if remote is None:
@@ -280,7 +283,7 @@ class Worker:
             self.close()
             raise SystemExit(f"env server did not start (track {track}); run it by hand with mode 'bench' to see why")
         self.n, self.obs_dim, self.n_actions, self.lap_length = struct.unpack("<iiif", header[4:])
-        if self.obs_dim not in (82, 137):
+        if self.obs_dim not in (82, 137, 9464):
             self.close()
             raise SystemExit("env server observation version differs from this task; refresh the training package")
         if self.n_actions < steer_choices * 24:
@@ -704,6 +707,31 @@ def main():
     ap.add_argument("--kart-build", default="",
                     help="the kart's garage build (改装) as a kart_build.py code, e.g. e1080h1080w1080b1080c132393 "
                          "(default: the stock kart). It changes the kart's physics like the game's garage does")
+    ap.add_argument("--flying-pet", type=int, default=0,
+                    help="flying pet itemId (category 52; 0 = no flying pet). Applies real flying-pet physics")
+    ap.add_argument("--train-mode", choices=("single", "base", "lora"), default="single",
+                    help="training mode: single (default), base (multi-target pretraining), or lora (adapter fine-tuning)")
+    ap.add_argument("--arch", default="",
+                    help="policy backbone architecture ID (default: mlp_82 for single; e.g. mlp_82_wide, pro_137, pro_137_xl)")
+    ap.add_argument("--cohort-spec", default="",
+                    help="JSON cohort specification file for base/multi-target LoRA training")
+    ap.add_argument("--max-active-slots", type=int, default=4,
+                    help="max simultaneous active cohort slots in base/multi-target training")
+    ap.add_argument("--rotate-every", type=int, default=5,
+                    help="rounds between cohort slot rotations when cohort entries exceed active slots")
+    ap.add_argument("--eval-targets", type=int, default=4,
+                    help="validation targets sampled per eval round in multi-target base training")
+    ap.add_argument("--base-model", default="",
+                    help="Base Model name or checkpoint path for --train-mode lora")
+    ap.add_argument("--lora-rank", type=int, default=16, help="LoRA adapter rank r")
+    ap.add_argument("--lora-alpha", type=float, default=32.0, help="LoRA scaling alpha")
+    ap.add_argument("--lora-dropout", type=float, default=0.0, help="LoRA dropout rate")
+    ap.add_argument("--lora-scope", default="actor_only", help="LoRA target scope: actor_only | actor_and_heads | all")
+    ap.add_argument("--lora-lr", type=float, default=5e-4, help="learning rate for LoRA adapter parameters")
+    ap.add_argument("--lora-update-norm", action="store_true", help="also update running obs_mean/obs_var during LoRA")
+    ap.add_argument("--max-rounds", type=int, default=0, help="stop cleanly after this many PPO rounds (0 = unlimited)")
+    ap.add_argument("--models-dir", default="", help="override canonical models/ root directory for direct CLI runs")
+    ap.add_argument("--trajectory", default="", help="with --race: save per-tick fingering JSON to this path")
     ap.add_argument("--borrow-kart", type=int,
                     help="RECORD ONLY: itemId of the kart whose network weights this run started from (0 = practice kart). "
                          "Does not affect physics or reward; best time always starts fresh and is earned by this kart")
@@ -787,12 +815,28 @@ def main():
                     help="Warp ray-query parity mode: fast (LBVH) or strict (4m CSR cell grid)")
     args = ap.parse_args()
     try:
-        race_setting = race_options.normalize(args.mode, args.speed_version, args.speed_tier, args.kart_build)
+        race_setting = race_options.normalize(args.mode, args.speed_version, args.speed_tier, args.kart_build, args.flying_pet)
     except ValueError as error:
         ap.error(str(error))
     args.kart_build = race_options.build_of(race_setting)  # the canonical code is what checkpoints compare
+    args.flying_pet = race_options.pet_of(race_setting)
     if args.kart_build and args.kart == 0:
         ap.error("练习车不能改装；请用 --kart 选一辆车")
+
+    # Delegate Base / LoRA / non-default-backbone runs to the unified multi-backbone trainer.
+    _delegate_unified = args.train_mode in ("base", "lora") or (args.arch and args.arch != "mlp_82")
+    if not _delegate_unified and args.race and args.init and Path(args.init).is_file():
+        try:
+            _probe_ckpt = torch.load(args.init, map_location="cpu", weights_only=False)
+            if isinstance(_probe_ckpt, dict) and (_probe_ckpt.get("arch", "mlp_82") != "mlp_82" or _probe_ckpt.get("pro_version")):
+                _delegate_unified = True
+        except Exception:
+            pass
+    if _delegate_unified:
+        apply_repeat_defaults(args)
+        import train_unified
+        train_unified.main(args)
+        return
 
     # Preserve the distinction between the default and an explicitly selected
     # option so resume/race can inherit the checkpoint's observation layout.
@@ -862,7 +906,12 @@ def main():
             args.ksv_reference = str(reference_path.resolve())
 
     name = args.name or args.map
-    out = HERE / "runs" / name
+    if PACKED:
+        weight_dir = HERE / "runs" / name
+        out = weight_dir
+    else:
+        weight_dir = model_store.resolve_model_dir(name, vars(args), models_dir=args.models_dir or None, create=not args.race)
+        out = model_store.output_dir(name, vars(args), models_dir=args.models_dir or None, create=not args.race)
     if args.sim_for:
         if args.sim_workers < 1:
             ap.error("--sim-for needs --sim-workers (the learner's --remote-workers)")
@@ -874,9 +923,9 @@ def main():
         ap.error("use either --resume or --init, not both")
     # A stopped run's last update can be materially worse than its best timed race.
     # Resume from the best policy by default; using last.pt remains available as an explicit escape hatch.
-    resume_checkpoint = (out / "last.pt" if args.resume_last or not (out / "best.pt").exists()
-                        else out / "best.pt")
-    checkpoint_path = (Path(args.init) if args.init else out / "best.pt") if args.race else (
+    resume_checkpoint = (weight_dir / "last.pt" if args.resume_last or not (weight_dir / "best.pt").exists()
+                        else weight_dir / "best.pt")
+    checkpoint_path = (Path(args.init) if args.init else weight_dir / "best.pt") if args.race else (
         resume_checkpoint if args.resume and resume_checkpoint.exists() else Path(args.init) if args.init else None)
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False) if checkpoint_path else None
     saved_heads = checkpoint_heads(checkpoint) if checkpoint is not None else None
@@ -905,7 +954,7 @@ def main():
     heads = [args.steer_choices, *HEADS[1:]]
     if saved_heads and (args.resume or args.race) and saved_heads != heads:
         ap.error("--resume/--race must keep the saved action heads; expand with --init and a new --name")
-    if not args.race and not args.resume and any((out / file).exists() for file in ("last.pt", "best.pt")):
+    if not args.race and not args.resume and any((weight_dir / file).exists() for file in ("last.pt", "best.pt")):
         ap.error("this run already has a checkpoint; use --resume to keep it, or a new --name to start/expand a run")
     try:
         weights = policy_weights(checkpoint, heads, expand=not (args.resume or args.race)) if checkpoint is not None else None
@@ -915,8 +964,14 @@ def main():
         previous = json.loads((out / "config.json").read_text())
         if previous.get("equal_branch_progress", False) != args.equal_branch_progress:
             ap.error("cannot change --equal-branch-progress on resume; use --init and a new --name")
+    weight_dir.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
     track, about = prepare(args.map)
+    if not PACKED:
+        try:
+            flying_pet.ensure_catalog(CLIENT, BENCH)
+        except (OSError, RuntimeError):
+            pass
     try:
         virtual_wall_file = virtual_walls.wall_file(args.map)
     except FileNotFoundError as error:
@@ -999,6 +1054,7 @@ def main():
                 local_wall_penalty=args.local_wall_penalty,
                 local_section_start=args.local_section_start, local_section_end=args.local_section_end,
                 kart=args.kart, kart_build=race_options.build_of(race_setting),
+                flying_pet=race_options.pet_of(race_setting),
                 equal_branch_progress=args.equal_branch_progress,
                 finish_aware=args.finish_aware, finish_drift_guard=args.finish_drift_guard,
                 shortcut_reward=args.shortcut_reward, shortcut_penalty=args.shortcut_penalty,
@@ -1058,6 +1114,30 @@ def main():
         print(f"resumed from {checkpoint_path.name} at {state['steps']} decisions, best={state['best']}", flush=True)
     (out / "config.json").write_text(json.dumps(vars(args), indent=1))
 
+    _orig_stdout, _orig_stderr, _tee_log = sys.stdout, sys.stderr, None
+    if not PACKED:
+        class _LogTee:
+            def __init__(self, primary, handle):
+                self._p, self._h = primary, handle
+            def write(self, text):
+                r = self._p.write(text)
+                try:
+                    self._h.write(text); self._h.flush()
+                except OSError:
+                    pass
+                return r
+            def flush(self):
+                self._p.flush()
+                try:
+                    self._h.flush()
+                except OSError:
+                    pass
+            def __getattr__(self, attr):
+                return getattr(self._p, attr)
+        _tee_log = (out / "log.txt").open("a", encoding="utf-8")
+        sys.stdout = _LogTee(_orig_stdout, _tee_log)
+        sys.stderr = _LogTee(_orig_stderr, _tee_log)
+
     def make_worker(i, remote=None):
         return Worker(track, args.envs, args.seed * 100 + i, "train", args.repeat, args.episode_steps, args.official, args.laps,
                       args.gauge_reward, args.flying_start, args.wall_penalty, args.start_section, kart=args.kart,
@@ -1085,6 +1165,7 @@ def main():
             repeat=args.repeat, max_steps=args.episode_steps, official_prob=args.official, laps=args.laps,
             gauge_reward=args.gauge_reward, flying_start=args.flying_start, wall_penalty=args.wall_penalty,
             start_section=args.start_section, kart=args.kart, kart_build=race_options.build_of(race_setting),
+            flying_pet=race_options.pet_of(race_setting),
             finish_aware=args.finish_aware, finish_drift_guard=args.finish_drift_guard,
             local_wall_penalty=args.local_wall_penalty, local_section_start=args.local_section_start,
             local_section_end=args.local_section_end, equal_branch_progress=args.equal_branch_progress,
@@ -1128,8 +1209,15 @@ def main():
         policy_state, optim_state = policy.state_dict(), optim.state_dict()
         if split:  # keep checkpoints loadable on computers without an Apple GPU
             policy_state, optim_state = to_cpu(policy_state), to_cpu(optim_state)
-        torch.save({"policy": policy_state, "optim": optim_state, "state": state, "args": vars(args), "heads": heads}, temporary)
+        torch.save({"policy": policy_state, "optim": optim_state, "state": state, "args": vars(args), "heads": heads,
+                    "arch": "mlp_82", "model_kind": "single"}, temporary)
         temporary.replace(path)
+        if not PACKED:
+            model_store.write_manifest(weight_dir, {
+                "name": name, "kind": "single", "arch": "mlp_82", "map": args.map,
+                "kart": args.kart, "build": args.kart_build, "pet": args.flying_pet,
+                "bestSeconds": state.get("best"), "steps": state.get("steps"), "rounds": state.get("rounds"),
+            })
 
     csv_path = out / "progress.csv"
     new_csv = not csv_path.exists()
@@ -1265,7 +1353,8 @@ def main():
                 print("WARNING load-status update skipped (file busy); training continues", flush=True)
                 load_publish_warned = True
 
-    while time.time() < deadline and not (out / "STOP").exists():
+    while (time.time() < deadline and not (out / "STOP").exists() and not (weight_dir / "STOP").exists()
+           and (args.max_rounds <= 0 or state["rounds"] < args.max_rounds)):
         if args.auto_load:
             try:
                 request = json.loads((out / "load-request.json").read_text("utf-8"))
@@ -1434,13 +1523,13 @@ def main():
         if state["rounds"] % args.eval_every == 0:
             if inference_threads != torch_threads:
                 torch.set_num_threads(inference_threads)
-            save(out / "last.pt")
+            save(weight_dir / "last.pt")
             # The replay command reruns the network from a checkpoint.  Keep the
             # exact weights this evaluation used so a replay of "the last race"
             # reproduces that race instead of whatever the network looks like now.
-            snapshot = out / "eval.tmp"
-            shutil.copyfile(out / "last.pt", snapshot)
-            snapshot.replace(out / "eval.pt")
+            snapshot = weight_dir / "eval.tmp"
+            shutil.copyfile(weight_dir / "last.pt", snapshot)
+            snapshot.replace(weight_dir / "eval.pt")
             publish_load(evaluating=True)
             print(f"EVAL round={state['rounds']} starting", flush=True)
             record = None
@@ -1457,7 +1546,7 @@ def main():
                 if record is not None:
                     record.unlink(missing_ok=True)
                 eval_env.close()
-                if (out / "STOP").exists():
+                if (out / "STOP").exists() or (weight_dir / "STOP").exists():
                     break
                 eval_env = make_eval_env()
                 det = ("truncated", 0.0, 0.0, str(error))
@@ -1465,7 +1554,7 @@ def main():
             if improved:
                 state["best"] = det[1]
                 state["regression_evals"] = 0
-                save(out / "best.pt")
+                save(weight_dir / "best.pt")
             if record is not None:
                 try:
                     if improved and record.is_file():
@@ -1483,12 +1572,12 @@ def main():
                         record.unlink(missing_ok=True)
                 except OSError as error:
                     print(f"WARNING evolution record not saved: {error}", flush=True)
-            record_farthest(state, det[2], lambda: save(out / "farthest.pt"))
+            record_farthest(state, det[2], lambda: save(weight_dir / "farthest.pt"))
             if not improved and state["best"] is not None and args.rollback_patience:
                 regressed = materially_regressed(det[0], det[1], state["best"], args.rollback_regression)
                 state["regression_evals"] = state.get("regression_evals", 0) + 1 if regressed else 0
-                if state["regression_evals"] >= args.rollback_patience and (out / "best.pt").is_file():
-                    best_ckpt = torch.load(out / "best.pt", map_location="cpu", weights_only=False)
+                if state["regression_evals"] >= args.rollback_patience and (weight_dir / "best.pt").is_file():
+                    best_ckpt = torch.load(weight_dir / "best.pt", map_location="cpu", weights_only=False)
                     policy.load_state_dict(best_ckpt["policy"])
                     if split:
                         actor.load_state_dict(policy.state_dict())
@@ -1502,7 +1591,7 @@ def main():
                     state["regression_evals"] = 0
                     line += (f"\nROLLBACK restored best.pt after {args.rollback_patience} regressed evaluations; "
                              f"next learning rate={reduced_lr:g}")
-            save(out / "last.pt")
+            save(weight_dir / "last.pt")
             row += [det[0], f"{det[1]:.2f}", f"{det[2]:.0f}", state["best"] or ""]
             line += (f"\nRACE round={state['rounds']} hours={hours:.2f} {det[0]} {det[1]:.2f} s ({det[2]:.0f} m) {det[3]} | best={state['best']}")
         else:
@@ -1524,9 +1613,15 @@ def main():
 
     if pending is not None:
         pending.join()
-    save(out / "last.pt")
+    save(weight_dir / "last.pt")
     csv_file.close()
     print(f"RESULT stopped after {state['steps']} decisions, {state['rounds']} rounds, best race {state['best']} s", flush=True)
+    if _tee_log is not None:
+        sys.stdout, sys.stderr = _orig_stdout, _orig_stderr
+        try:
+            _tee_log.close()
+        except OSError:
+            pass
     env.close()
     eval_env.close()
 

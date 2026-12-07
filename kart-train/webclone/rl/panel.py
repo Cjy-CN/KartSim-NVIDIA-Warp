@@ -39,9 +39,13 @@ import config
 import appearance
 import autopilot as autopilot_plans
 import coach as coach_ai
+import cohort_builder
 import newmap  # noqa: E402  (puts webclone/farm on the path)
+import flying_pet
 import frequency
 import kart_build
+import model_registry
+import model_store
 import race_options
 import farm  # noqa: E402
 import finish_stats
@@ -80,6 +84,7 @@ PAGE_UPDATES = HERE / "panel-updates.js"
 PAGE_NOTES = HERE / "panel-notes.js"
 PAGE_CATALOG = HERE / "panel-catalog.js"
 PAGE_TASK_SETUP = HERE / "panel-task-setup.js"
+PAGE_MODES = HERE / "panel-modes.js"
 PAGE_NOVICE = HERE / "panel-novice.js"
 PAGE_COACH = HERE / "panel-coach.js"
 PAGE_REPLAYS = HERE / "panel-replays.js"
@@ -112,16 +117,14 @@ def job_race(job):
 
 
 def request_race(body):
-    """Read the page's race fields, defaulting to 个人 · 国服 · 标准 with the stock kart.
-
-    ``build`` is the selected kart's garage build (改装): it is checked against what that kart's garage allows,
-    so a build never reaches a training job, a driver or a replay of a kart that could not have it.
-    """
+    """Read the page's race fields, defaulting to 个人 · 国服 · 标准 with the stock kart and no flying pet."""
     try:
         build = body.get("build")
         if build:
             build = newmap.checked_build(int(body.get("kart") or 0), build)
-        return race_options.normalize(body.get("mode"), body.get("speedVersion"), body.get("speedTier"), build)
+        pet = body.get("pet") if "pet" in body else body.get("flyingPet")
+        pet = newmap.checked_pet(pet) if pet else 0
+        return race_options.normalize(body.get("mode"), body.get("speedVersion"), body.get("speedTier"), build, pet)
     except (TypeError, ValueError) as error:
         raise ValueError(str(error)) from None
 
@@ -257,26 +260,30 @@ def live_export_filename(data):
 
 def model_export(name, which):
     """Download a checkpoint already synced to the hub, without changing the training job."""
-    if which not in ("best", "last"):
-        raise ValueError("请选择最快模型或最后模型。")
+    if which not in ("best", "last", "best_lora", "last_lora"):
+        raise ValueError("请选择最快模型、最后模型或 LoRA 适配器权重。")
     jobs = hub_data()["jobs"]
     if not farm.NAME.fullmatch(name) or name in (".", "..") or name not in jobs:
         raise FileNotFoundError("没有这个训练任务，请刷新面板后再试。")
-    path = farm.RUNS / name / f"{which}.pt"
-    if not path.resolve().is_relative_to(farm.RUNS.resolve()):
+    job = jobs[name]
+    path = model_store.weight_path(name, f"{which}.pt", job=job, runs_dir=farm.RUNS)
+    resolved_path = path.resolve()
+    allowed_roots = [farm.RUNS.resolve(), model_store.current_models_root().resolve()]
+    if not any(resolved_path.is_relative_to(root) for root in allowed_roots):
         raise FileNotFoundError("没有这个任务的模型。")
     try:
         data = path.read_bytes()
     except FileNotFoundError:
         raise FileNotFoundError("这个模型尚未保存或同步到控制端，请稍后再试。") from None
-    job = jobs[name]
+    meta = model_store.parse_job_meta(job)
     imported = job.get("imported", {})
     track = re.sub(r"[^A-Za-z0-9_-]", "_", newmap.option(job, "--map", "village_R01"))
     races = newmap.races(name)
+    base_which = "best" if which.startswith("best") else "last"
     seconds = None
-    if which == "best":
+    if base_which == "best":
         # The displayed RACE time is rounded; best= retains the full recorded precision.
-        log = farm.RUNS / name / "log.txt"
+        log = model_store.output_path(name, "log.txt", job=job, runs_dir=farm.RUNS)
         exact = re.findall(r"\|\s*best=([\d.]+)(?=\s|$)", log.read_text("utf-8", "replace")) if log.exists() else []
         times = [float(value) for value in exact]
         times += [value for _, outcome, value in races if outcome == "finished"] if not times else []
@@ -286,9 +293,14 @@ def model_export(name, which):
     if imported.get("which") == which:
         seconds = imported.get("seconds")
     score = f"{seconds:.3f}" if seconds is not None and math.isfinite(seconds) and seconds > 0 else \
-        "unfinished" if which == "last" and races else "unknown"
+        "unfinished" if base_which == "last" and races else "unknown"
     repeat = job_repeat(job)
     race = job_race(job)
+    if which in ("best_lora", "last_lora"):
+        rank = meta.get("lora_rank") or 16
+        return data, f"{name}-{meta['arch']}-r{rank}-{which}-{score}.pt"
+    if meta["train_mode"] == "base":
+        return data, f"{name}-{meta['arch']}-base-{which}-{score}.pt"
     return data, f"{track}-k{newmap.kart_of(job)}{race_options.tag(*race)}{frequency.tag(repeat)}-{which}-{score}.pt"
 
 
@@ -312,29 +324,44 @@ def keys_export(name):
         raise KeysExportBusy("另一份指法正在生成，请等它完成后再试。")
     try:
         seconds = job_best_seconds(row)
-        try:
-            laps = int(newmap.find_map(row["map"], trainable=False).get("laps") or 2)
-        except SystemExit as error:  # newmap reports an unknown map the command-line way
-            raise ValueError(str(error)) from None
-        track_name = next((item.get("name", row["map"]) for item in newmap.maps()
-                           if item["track"].lower() == row["map"].lower()), row["map"])
-        config.LOCAL.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="job-keys-", dir=config.LOCAL) as scratch:
-            scratch = Path(scratch)
-            snapshot, driver, output = scratch / "best.pt", scratch / "driver.json", scratch / "keys.json"
-            snapshot.write_bytes(model)  # a copy: training may replace the file meanwhile
-            export_task_driver(snapshot, driver, row["map"], track_name, laps, row["kart"], name,
-                               seconds if seconds is not None else 0.0, row_race(row))
-            done = subprocess.run([
-                sys.executable, "-X", "utf8", "-u", str(config.BENCH / "race_probe.py"),
-                "--driver", str(driver), "--out", str(scratch / "race.json"), "--seconds", f"{JOB_REPLAY_SECONDS:g}",
-                "--racers", "1", "--no-collisions", "--no-slipstream", "--no-catchup", "--faithful",
-                "--trajectory", str(output),
-            ], cwd=config.BENCH, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
-            if done.returncode != 0 or not output.is_file():
-                detail = (done.stdout + done.stderr).strip()[-1200:]
-                raise RuntimeError("指法没有生成成功。" + (f"\n{detail}" if detail else ""))
-            data = json.loads(output.read_text("utf-8"))
+        raw_job = hub_data()["jobs"].get(name)
+        cached_fg = model_store.output_path(name, "best_fingering.json", job=raw_job, runs_dir=farm.RUNS)
+        if cached_fg.is_file() and row.get("arch", "mlp_82").startswith("pro_"):
+            data = json.loads(cached_fg.read_text("utf-8"))
+        else:
+            try:
+                laps = int(newmap.find_map(row["map"], trainable=False).get("laps") or 2)
+            except SystemExit as error:  # newmap reports an unknown map the command-line way
+                raise ValueError(str(error)) from None
+            track_name = next((item.get("name", row["map"]) for item in newmap.maps()
+                               if item["track"].lower() == row["map"].lower()), row["map"])
+            config.LOCAL.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="job-keys-", dir=config.LOCAL) as scratch:
+                scratch = Path(scratch)
+                snapshot, driver, output = scratch / "best.pt", scratch / "driver.json", scratch / "keys.json"
+                snapshot.write_bytes(model)  # a copy: training may replace the file meanwhile
+                if row.get("arch", "mlp_82").startswith("pro_"):
+                    race_cmd = [
+                        sys.executable, "-X", "utf8", "-u", str(HERE / "train.py"),
+                        "--map", row["map"], "--kart", str(row["kart"]), "--race", "--init", str(snapshot),
+                        "--repeat", str(row.get("repeat") or frequency.DEFAULT_REPEAT),
+                        "--trajectory", str(output), *race_options.cli_args(*row_race(row)),
+                    ]
+                    done = subprocess.run(race_cmd, cwd=HERE, capture_output=True, text=True,
+                                          encoding="utf-8", errors="replace", timeout=600)
+                else:
+                    export_task_driver(snapshot, driver, row["map"], track_name, laps, row["kart"], name,
+                                       seconds if seconds is not None else 0.0, row_race(row))
+                    done = subprocess.run([
+                        sys.executable, "-X", "utf8", "-u", str(config.BENCH / "race_probe.py"),
+                        "--driver", str(driver), "--out", str(scratch / "race.json"), "--seconds", f"{JOB_REPLAY_SECONDS:g}",
+                        "--racers", "1", "--no-collisions", "--no-slipstream", "--no-catchup", "--faithful",
+                        "--trajectory", str(output),
+                    ], cwd=config.BENCH, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+                if done.returncode != 0 or not output.is_file():
+                    detail = (done.stdout + done.stderr).strip()[-1200:]
+                    raise RuntimeError("指法没有生成成功。" + (f"\n{detail}" if detail else ""))
+                data = json.loads(output.read_text("utf-8"))
     finally:
         KEYS_LOCK.release()
     race = data.get("race") if isinstance(data, dict) else None
@@ -967,7 +994,7 @@ def track_sections(track):
     """Read-only course map, with ids and safe starts from the actual training environment."""
     row = next(row for row in tracks() if row["track"] == track)
     client, bench = newmap.CLIENT, HERE.parent / "bench"
-    sources = ["action-space.ts", "finish-context.ts", "kart-profile.ts", "kart-build.ts", "kartenv.ts", "kartrl.ts",
+    sources = ["action-space.ts", "finish-context.ts", "kart-profile.ts", "kart-build.ts", "flying-pet.ts", "kartenv.ts", "kartrl.ts", "foundation-sensors.ts",
                "route-shortcuts.ts",
                "stationary-roads.ts", "rail-config.ts", "track-sections.ts", "rho-extract.ts", "obstacle-scene.ts",
                "virtual-walls.mjs"]
@@ -1045,6 +1072,31 @@ def kart_rarity():
 
 
 KART_BUILDS_RETRY = {"after": 0.0}
+FLYING_PETS_RETRY = {"after": 0.0}
+
+
+def flying_pets_file():
+    """flying-pets.json next to the game client, exported on first use; None when unavailable."""
+    path = newmap.CLIENT / "flying-pets.json"
+    if time.monotonic() >= FLYING_PETS_RETRY["after"]:
+        try:
+            return flying_pet.ensure_catalog(newmap.CLIENT, config.BENCH)
+        except (OSError, RuntimeError) as error:
+            FLYING_PETS_RETRY["after"] = time.monotonic() + 600
+            print(f"WARNING {error}", flush=True)
+    return path if path.is_file() else None
+
+
+def flying_pets():
+    """Default no-pet entry (0) followed by all 126 real-physics flying pets."""
+    fp_file = flying_pets_file()
+    catalog_path = config.API / "api_shop_catalog.json"
+
+    def read():
+        rows = [{"id": 0, "name": "无飞宠（默认）", "summary": "不佩戴飞宠，保持车辆与改装原物理", "stats": {}}]
+        rows.extend(flying_pet.entries(newmap.CLIENT))
+        return rows
+    return cached("flying-pets", (stamp(fp_file) if fp_file else None, stamp(catalog_path)), read)
 
 
 def kart_builds_file():
@@ -1120,8 +1172,10 @@ def static_version():
     profiles = newmap.CLIENT / "kart-profiles.json"
     physics = newmap.CLIENT / "src" / "physics" / "data"
     builds = kart_builds_file()
+    pets_file = flying_pets_file()
     return hashlib.sha256(repr((stamp(newmap.MAPS), newmap.virtual_walls.stamp(), stamp(catalog), stamp(profiles),
                                 stamp(builds) if builds else None,
+                                stamp(pets_file) if pets_file else None,
                                 stamp(KART_RARITY) if KART_RARITY.is_file() else None,
                                 tuple((path.name, stamp(path)) for path in physics.glob("vehicle-physics-*.csv")))).encode()).hexdigest()[:16]
 
@@ -1145,7 +1199,11 @@ def static_catalog():
              "notes": notes(row)} for row in rows]
     # The option tables of the 改装 editor (parts, cube functions, 迅 skills) come from the game's own library.
     return {"version": version, "maps": maps, "karts": karts(),
-            "builds": kart_build.catalog(newmap.CLIENT).get("tables") or {}}
+            "builds": kart_build.catalog(newmap.CLIENT).get("tables") or {},
+            "flyingPets": flying_pets(),
+            "backbones": model_registry.list_backbones(),
+            "buildPresets": cohort_builder.list_build_presets(),
+            "modelsRoot": "models"}
 
 
 def pace(name, job):
@@ -1154,7 +1212,7 @@ def pace(name, job):
     speedup: game seconds driven per real second, all its karts together; driven: hours of driving so far;
     nextRace: seconds until its next timed race, at the pace of its rounds so far.
     """
-    path = farm.RUNS / name / "progress.csv"
+    path = model_store.output_path(name, "progress.csv", job=job, runs_dir=farm.RUNS)
 
     def read():
         try:
@@ -1178,8 +1236,18 @@ def jobs(data):
     rows = []
     evolution_chains = {}
     for name, job in data["jobs"].items():
-        races = cached(("races", name), stamp(farm.RUNS / name / "log.txt"), lambda: newmap.races(name))
-        collisions = cached(("collisions", name), stamp(farm.RUNS / name / "log.txt"),
+        run_log = model_store.output_path(name, "log.txt", job=job, runs_dir=farm.RUNS)
+        run_cfg = model_store.output_path(name, "config.json", job=job, runs_dir=farm.RUNS)
+        run_out_dir = model_store.output_dir(name, job=job, runs_dir=farm.RUNS)
+        run_model_dir = model_store.resolve_model_dir(name, job=job, runs_dir=farm.RUNS)
+        best_pt = model_store.weight_path(name, "best.pt", job=job, runs_dir=farm.RUNS)
+        last_pt = model_store.weight_path(name, "last.pt", job=job, runs_dir=farm.RUNS)
+        best_lora_pt = model_store.weight_path(name, "best_lora.pt", job=job, runs_dir=farm.RUNS)
+        last_lora_pt = model_store.weight_path(name, "last_lora.pt", job=job, runs_dir=farm.RUNS)
+        meta = model_store.parse_job_meta(job)
+        manifest = model_store.read_manifest(run_model_dir)
+        races = cached(("races", name), stamp(run_log), lambda: newmap.races(name))
+        collisions = cached(("collisions", name), stamp(run_log),
                             lambda: newmap.race_collision_counts(name))
         finished = [seconds for _, outcome, seconds in races if outcome == "finished"]
         seed = newmap.option(job, "--seed")
@@ -1192,6 +1260,8 @@ def jobs(data):
         switches = [flag for flag, *_ in newmap.SWITCHES if flag in job["args"] and visible_setting(flag)]
         repeat = job_repeat(job)
         race = job_race(job)
+        pet_id = race_options.pet_of(race)
+        pet_label = flying_pet.short(pet_id, newmap.CLIENT) if pet_id else ""
         extras = ([f"{KNOB_NAMES[flag]} {value:g}" for flag, value in settings.items() if flag != "--seed"]
                   + [label for flag, label, *_ in newmap.SWITCHES if flag in switches])
         if repeat != frequency.DEFAULT_REPEAT:
@@ -1200,25 +1270,39 @@ def jobs(data):
             extras.append(f"比赛设置 {race_options.label(*race[:3])}")
         if race_options.build_of(race):
             extras.append(f"改装 {kart_build.label(race_options.build_of(race))}")
+        if pet_id:
+            extras.append(f"飞宠 {pet_label}")
+        if meta["arch"] and meta["arch"] != "mlp_82":
+            extras.append(f"架构 {meta['arch']}")
+        if meta["train_mode"] == "lora" and meta["base_model"]:
+            extras.append(f"LoRA r={meta.get('lora_rank') or 16} · 底模 {meta['base_model']}")
         # The level a job drives at now: one race is a draw, and its best race is the luckiest of all its draws.
         recent = [seconds for _, outcome, seconds in races[-RECENT:] if outcome == "finished"]
         status = newmap.status_of(job)
         live_pace = pace(name, job) if status in farm.ACTIVE else None
-        run_log = farm.RUNS / name / "log.txt"
         resources = cached(("finish_resources", name), stamp(run_log),
                            lambda: finish_stats.resource_stats(run_log, RECENT))
         finish_mode = cached(("finish_mode", name),
-                             (stamp(farm.RUNS / name / "config.json"), stamp(run_log), tuple(job["args"])),
-                             lambda: finish_stats.training_mode(farm.RUNS / name, job))
+                             (stamp(run_cfg), stamp(run_log), tuple(job["args"])),
+                             lambda: finish_stats.training_mode(run_out_dir, job))
         try:
             evolution = spectate.evolution_count(name, data, evolution_chains)
         except ValueError:
             evolution = 0
+        cohort_summary = manifest.get("cohortSummary")
         rows.append({"name": name, "map": newmap.option(job, "--map", "village_R01"), "kart": newmap.kart_of(job),
                      "repeat": repeat, "frequency": frequency.label(repeat),
                      "mode": race[0], "speedVersion": race[1], "speedTier": race[2],
                      "build": race_options.build_of(race),
                      "buildLabel": kart_build.label(race_options.build_of(race)) if race_options.build_of(race) else "",
+                     "pet": pet_id, "petLabel": pet_label,
+                     "trainMode": meta["train_mode"], "arch": meta["arch"],
+                     "baseModel": meta["base_model"], "loraRank": meta.get("lora_rank") or None,
+                     "cohortSummary": cohort_summary,
+                     "modelDir": model_store.rel_display(run_model_dir),
+                     "outputDir": model_store.rel_display(run_out_dir),
+                     "hasLoraBest": stamp(best_lora_pt) is not None,
+                     "hasLoraLast": stamp(last_lora_pt) is not None,
                      "speed": race_options.label(*race[:3]),
                      "stage": 2 if newmap.option(job, "--init") else 1,
                      "machine": job["worker"], "status": status, "statusText": "已导入" if job.get("imported") else newmap.status_text(job),
@@ -1229,9 +1313,9 @@ def jobs(data):
                       "hours": live_pace["hours"] if live_pace else (races[-1][0] if races else 0.0),
                       "best": min(finished, default=None), "races": races, "collisions": collisions,
                      "finishMode": finish_mode, "resources": resources,
-                     "model": stamp(farm.RUNS / name / "best.pt") is not None, "extras": extras, "seed": seed,
+                     "model": stamp(best_pt) is not None, "extras": extras, "seed": seed,
                      "evolution": evolution,
-                     "last": stamp(farm.RUNS / name / "last.pt") is not None, "settings": settings, "switches": switches,
+                     "last": stamp(last_pt) is not None, "settings": settings, "switches": switches,
                      "init": newmap.option(job, "--init"), "start": newmap.start_of(job, data["jobs"]),
                      "recent": {"median": round(statistics.median(recent), 3) if recent else None, "finished": len(recent),
                                 "races": len(races[-RECENT:])},
@@ -1246,7 +1330,9 @@ def overview_job(row, kart_names, map_names):
         "name", "map", "kart", "machine", "status", "statusText", "active", "planned",
         "hours", "best", "seed", "started", "ended", "stage", "recent", "collisions", "resources",
         "oldRules", "model", "last", "imported", "extras", "finishMode", "repeat", "frequency", "error",
-        "mode", "speedVersion", "speedTier", "build", "buildLabel", "speed", "evolution")}
+        "mode", "speedVersion", "speedTier", "build", "buildLabel", "pet", "petLabel", "speed", "evolution",
+        "trainMode", "arch", "baseModel", "loraRank", "cohortSummary", "modelDir", "outputDir",
+        "hasLoraBest", "hasLoraLast")}
     result.update({
         "kartName": kart_names.get(row["kart"], f"车型 {row['kart']}"),
         "mapName": map_names.get(row["map"].lower(), row["map"]),
@@ -1268,7 +1354,7 @@ def job_detail(name):
     kart_names = {entry["id"]: entry["name"] for entry in karts()}
     map_names = {entry["track"].lower(): entry.get("name", "") for entry in newmap.maps()}
     result = overview_job(row, kart_names, map_names)
-    model = farm.RUNS / name / "best.pt"
+    model = model_store.weight_path(name, "best.pt", job=data["jobs"].get(name), runs_dir=farm.RUNS)
     best_race = min((race for race in row["races"] if race[1] == "finished"),
                     key=lambda race: race[2], default=None)
     result.update({
@@ -1312,7 +1398,7 @@ JOB_REPLAY_SECONDS = 300.0
 
 def job_progress(name):
     """The last and the furthest timed evaluation in a run's progress.csv."""
-    path = farm.RUNS / name / "progress.csv"
+    path = model_store.output_path(name, "progress.csv", runs_dir=farm.RUNS)
 
     def read():
         try:
@@ -1361,20 +1447,20 @@ def job_replay_model(name, source):
     """
     if source not in REPLAY_MODELS:
         return None, False
-    run = farm.RUNS / name
-    if source == "last" and (run / EVAL_SNAPSHOT).is_file():
-        return run / EVAL_SNAPSHOT, False
-    model = run / REPLAY_MODELS[source]
+    eval_snap = model_store.weight_path(name, EVAL_SNAPSHOT, runs_dir=farm.RUNS)
+    if source == "last" and eval_snap.is_file():
+        return eval_snap, False
+    model = model_store.weight_path(name, REPLAY_MODELS[source], runs_dir=farm.RUNS)
     if model.is_file():
         return model, False
     if source != "farthest":
         return None, False
-    progress, last = job_progress(name), run / "last.pt"
+    progress, last = job_progress(name), model_store.weight_path(name, "last.pt", runs_dir=farm.RUNS)
     if (progress and last.is_file()
             and progress["last"]["progress"] >= progress["farthest"]["progress"] - 1e-6):
         # The last evaluation is also the furthest; use the same frozen weights
         # that produced its progress number when the worker uploaded them.
-        return ((run / EVAL_SNAPSHOT) if (run / EVAL_SNAPSHOT).is_file() else last), True
+        return (eval_snap if eval_snap.is_file() else last), True
     return None, False
 
 
@@ -1475,14 +1561,15 @@ def export_task_driver(model, out, track, name, laps, kart, source, seconds, rac
 
     def setting(key, default):
         try:
-            return json.loads((farm.RUNS / source / "config.json").read_text("utf-8")).get(key, default)
+            cfg_path = model_store.output_path(source, "config.json", runs_dir=farm.RUNS)
+            return json.loads(cfg_path.read_text("utf-8")).get(key, default)
         except (OSError, ValueError, AttributeError):
             return default
 
     export_policy.export(model, out, track, name, int(laps), float(seconds), source, {
         "kart": int(kart),
         "kartName": live_tools.kart_name(int(kart)),
-        "finishDriftGuard": live_tools.training_finish_drift_guard(farm.RUNS / source),
+        "finishDriftGuard": live_tools.training_finish_drift_guard(model_store.output_dir(source, runs_dir=farm.RUNS)),
         "finishAware": bool(setting("finish_aware", True)),
         "equalBranches": bool(setting("equal_branches", False)),
         **race_options.fields(race),
@@ -1607,8 +1694,9 @@ def lineage(name):
     if found is None:
         return None
     for node in found["nodes"]:
-        races = cached(("races", node["name"]), stamp(farm.RUNS / node["name"] / "log.txt"),
-                       lambda: newmap.races(node["name"]))
+        nlog = model_store.output_path(node["name"], "log.txt", job=data["jobs"].get(node["name"]), runs_dir=farm.RUNS)
+        races = cached(("races", node["name"]), stamp(nlog),
+                       lambda n=node["name"]: newmap.races(n))
         node["best"] = min((seconds for _, outcome, seconds in races if outcome == "finished"), default=None)
     return found
 
@@ -1674,9 +1762,9 @@ def driver_inventory(data):
     # Driver validity depends on the job arguments and saved best model. Hub
     # heartbeats and the active log do not change which driver is current.
     jobs_version = tuple(sorted((name, tuple(job.get("args", ())),
-                                 stamp(farm.RUNS / name / "best.pt"))
+                                 stamp(model_store.weight_path(name, "best.pt", job=job, runs_dir=farm.RUNS)))
                                 for name, job in data["jobs"].items()))
-    paths.extend(farm.RUNS / name / "best.pt" for name in data["jobs"])
+    paths.extend(model_store.weight_path(name, "best.pt", job=job, runs_dir=farm.RUNS) for name, job in data["jobs"].items())
     version = (jobs_version, tuple((str(path), stamp(path)) for path in paths),
                live_tools.driver_builder_digest())
     return cached("driver-inventory", version, lambda: live_tools.driver_inventory(data))
@@ -1687,9 +1775,9 @@ def cached_driver_inventory(data):
     paths = [newmap.CLIENT / "kart-profiles.json", *live_tools.DRIVERS.glob("*.json"),
              *live_tools.DRIVERS.glob("*.failed")]
     jobs_version = tuple(sorted((name, tuple(job.get("args", ())),
-                                 stamp(farm.RUNS / name / "best.pt"))
+                                 stamp(model_store.weight_path(name, "best.pt", job=job, runs_dir=farm.RUNS)))
                                 for name, job in data["jobs"].items()))
-    paths.extend(farm.RUNS / name / "best.pt" for name in data["jobs"])
+    paths.extend(model_store.weight_path(name, "best.pt", job=job, runs_dir=farm.RUNS) for name, job in data["jobs"].items())
     version = (jobs_version, tuple((str(path), stamp(path)) for path in paths),
                live_tools.driver_builder_digest())
     future = None
@@ -1784,7 +1872,9 @@ def overview(kart=0, global_only=False, race=race_options.DEFAULT):
                         "stage", "status", "statusText", "extras", "finishMode", "pace", "recent",
                         "collisions", "resources", "oldRules", "init", "start", "imported", "last",
                         "model", "lastUpdate", "repeat", "frequency", "mode", "speedVersion", "speedTier",
-                        "build", "buildLabel", "speed", "evolution")}
+                        "build", "buildLabel", "pet", "petLabel", "speed", "evolution",
+                        "trainMode", "arch", "baseModel", "loraRank", "cohortSummary", "modelDir", "outputDir",
+                        "hasLoraBest", "hasLoraLast")}
                     | {"active": True, "lastRace": row["races"][-1] if row.get("races") else None,
                        "races": row.get("races") or [],
                        "recentTimes": [seconds for _, outcome, seconds in (row.get("races") or [])
@@ -1823,12 +1913,14 @@ def overview(kart=0, global_only=False, race=race_options.DEFAULT):
                               and row_race(row) == row_race(job)),
                              {"state": "untrained", "reason": "尚无可用的完赛模型"})
     active_jobs.sort(key=lambda job: job["name"])
+    base_models = model_store.list_base_models(hub_jobs=data["jobs"])
     if global_only:
         return {"hub": hub, "web": web, "webPort": WEB_PORT, "live": live, "livePort": LIVE_PORT,
                 "panelPort": PORT, "workerPort": WORKER_DASHBOARD_PORT,
                 "aiExport": cached_live_status(live), "join": "" if farm.LOCAL_ONLY else f"irm http://{lan_address()}:{farm.PORT}/join | iex",
                 "localOnly": farm.LOCAL_ONLY,
                 "machines": machines, "maps": [], "staticVersion": static_version(), "activeJobs": active_jobs,
+                "baseModels": base_models,
                 "recentWindow": RECENT, "autopilot": autopilot_view(all_rows), "coach": coach_summary(),
                 "jobs": [overview_job(row, kart_names, map_names) for row in all_rows],
                 "tasks": tasks[:6], "canUpdateDrivers": True, "driverInventory": compact_inventory,
@@ -1880,7 +1972,7 @@ def overview(kart=0, global_only=False, race=race_options.DEFAULT):
             "aiExport": cached_live_status(live),
             "join": "" if farm.LOCAL_ONLY else f"irm http://{lan_address()}:{farm.PORT}/join | iex",
             "localOnly": farm.LOCAL_ONLY, "machines": machines, "maps": maps,
-            "staticVersion": static_version(), "activeJobs": active_jobs, "recentWindow": RECENT,
+            "staticVersion": static_version(), "activeJobs": active_jobs, "baseModels": base_models, "recentWindow": RECENT,
             "autopilot": autopilot_view(all_rows), "coach": coach_summary(),
             "jobs": [overview_job(row, kart_names, map_names) for row in all_rows],
             "tasks": tasks[:6], "canUpdateDrivers": True, "driverInventory": compact_inventory,
@@ -1938,7 +2030,7 @@ def borrowable(track, kart, repeat=frequency.DEFAULT_REPEAT, race=race_options.D
         if job["map"].lower() != track.lower() or (job["kart"] == kart and not built) or job["best"] is None \
                 or job["repeat"] != repeat or row_race(job) != stock:
             continue
-        if not (farm.RUNS / job["name"] / "best.pt").exists():
+        if not model_store.weight_path(job["name"], "best.pt", runs_dir=farm.RUNS).exists():
             continue
         other = job["kart"]
         by_kart[other] = min(by_kart.get(other, math.inf), job["best"])
@@ -2153,7 +2245,7 @@ def coach_job_settings(job):
 
 def _run_lines(name, filename):
     try:
-        return (farm.RUNS / name / filename).read_text("utf-8", "replace").splitlines()
+        return model_store.output_path(name, filename, runs_dir=farm.RUNS).read_text("utf-8", "replace").splitlines()
     except OSError:
         return []
 
@@ -2293,7 +2385,9 @@ def autopilot():
             AUTOPILOT = autopilot_plans.Autopilot(
                 config.LOCAL / "autopilot.json", hub_data=hub_data, act=act,
                 has_finished_model=autopilot_has_model,
-                has_saved_model=lambda name: any((farm.RUNS / name / f"{which}.pt").is_file() for which in ("best", "last")),
+                has_saved_model=lambda name: any(
+                    model_store.weight_path(name, f"{which}.pt", runs_dir=farm.RUNS).is_file()
+                    for which in ("best", "last")),
                 pick_machine=autopilot_machine,
                 job_hours=lambda name: next((row["hours"] for row in jobs(hub_data()) if row["name"] == name), 0.0),
                 status_of=newmap.status_of,
@@ -2374,6 +2468,248 @@ def launch(what):
     return {"ok": False, "text": f"{name}没有启动起来，看看{output}里写了什么。"}
 
 
+def cohort_preview(body):
+    """Expand and validate a Base Model or multi-target LoRA cohort matrix."""
+    trainable = {row["track"]: row for row in tracks()}
+    valid_karts = {entry["id"]: entry for entry in karts()}
+    cohort = cohort_builder.build_cohort(body, trainable, valid_karts, newmap.CLIENT)
+    return {"ok": True, "cohort": cohort}
+
+
+def _unique_job_name(base_slug: str, existing_jobs: dict) -> str:
+    clean = model_store.sanitize_slug(base_slug, fallback="train")[:54]
+    if clean not in existing_jobs:
+        return clean
+    idx = 2
+    while f"{clean}-{idx}" in existing_jobs:
+        idx += 1
+    return f"{clean}-{idx}"
+
+
+def _pick_submit_machine(body, data):
+    wanted = body.get("machine")
+    if wanted:
+        record = data["workers"].get(wanted)
+        if record is not None and (not farm.LOCAL_ONLY or farm.is_local_worker(wanted, record)) and record.get("approved"):
+            return wanted, None
+        return None, "外部训练电脑已停用或本机 worker 未批准，请先确认本机 worker 在线。"
+    for name, record in data["workers"].items():
+        if record.get("approved") and not record.get("retired") and (not farm.LOCAL_ONLY or farm.is_local_worker(name, record)):
+            return name, None
+    return None, "本机 worker 不可用，请先在右上角“服务诊断”中启动后台服务。"
+
+
+def submit_base_job(body, data):
+    """Validate and submit a Base Model (multi-track/kart/build/pet) training task."""
+    machine, err = _pick_submit_machine(body, data)
+    if err:
+        return {"ok": False, "text": err}
+    arch = str(body.get("arch") or "pro_137")
+    try:
+        model_registry.get_backbone(arch)
+    except ValueError as error:
+        return {"ok": False, "text": str(error)}
+    try:
+        hours = float(body.get("hours") or 4.0)
+    except (TypeError, ValueError):
+        return {"ok": False, "text": "训练时长必须是数字。"}
+    if not 0.05 <= hours <= 72:
+        return {"ok": False, "text": "底模训练时长要在 0.05 到 72 小时之间。"}
+    try:
+        repeat = int(body.get("repeat") or frequency.DEFAULT_REPEAT)
+    except (TypeError, ValueError):
+        return {"ok": False, "text": "操作频率不认识，刷新网页后再试。"}
+    if not frequency.valid(repeat):
+        return {"ok": False, "text": "操作频率超出范围，刷新网页后再试。"}
+    try:
+        cohort = cohort_preview(body)["cohort"]
+    except ValueError as error:
+        return {"ok": False, "text": str(error)}
+    if not cohort["entries"]:
+        return {"ok": False, "text": "底模训练矩阵至少需要 1 个有效组合，请先选择赛道与车型。"}
+
+    raw_name = str(body.get("name") or "").strip()
+    default_slug = f"base-{arch}-{cohort['tracksCount']}m-{cohort['kartsCount']}k"
+    job_name = _unique_job_name(raw_name or default_slug, data["jobs"])
+    slots = max(1, min(16, int(body.get("maxActiveSlots") or 4)))
+    rotate_every = max(1, min(100, int(body.get("rotateEvery") or 5)))
+    lr = float(body.get("lr") or 3e-4)
+    seed = body.get("seed")
+    if seed is None or seed == "":
+        seed = secrets.randbelow(1_000_000)
+    seed = int(seed)
+
+    first = cohort["entries"][0]
+    cohort_file = f"cohort-{job_name}.json"
+    train_args = [
+        "--train-mode", "base",
+        "--arch", arch,
+        "--map", first["track"],
+        "--kart", str(first["kart"]),
+        "--hours", f"{hours:g}",
+        "--rules", str(newmap.RULES),
+        "--cohort-spec", cohort_file,
+        "--max-active-slots", str(slots),
+        "--rotate-every", str(rotate_every),
+        "--lr", f"{lr:g}",
+        "--seed", str(seed),
+        *race_options.cli_args(cohort["mode"], cohort["speedVersion"], cohort["speedTier"],
+                               first.get("build", ""), first.get("pet", 0)),
+    ]
+    if repeat != frequency.DEFAULT_REPEAT:
+        train_args += ["--repeat", str(repeat)]
+
+    mdir = model_store.resolve_model_dir(job_name, {"train_mode": "base", "arch": arch}, runs_dir=farm.RUNS, create=True)
+    out_dir = model_store.output_dir(job_name, {"train_mode": "base", "arch": arch}, runs_dir=farm.RUNS, create=True)
+    cohort_json = json.dumps(cohort, indent=2, ensure_ascii=False)
+    (out_dir / "cohort_spec.json").write_text(cohort_json, "utf-8")
+    model_store.write_manifest(mdir, {
+        "name": job_name, "kind": "base", "arch": arch,
+        "map": first["track"], "kart": first["kart"], "pet": first.get("pet", 0),
+        "cohortSummary": {k: cohort[k] for k in ("totalEntries", "tracksCount", "kartsCount", "buildsCount", "petsCount")},
+    })
+    farm.PACK.mkdir(parents=True, exist_ok=True)
+    (farm.PACK / cohort_file).write_text(cohort_json, "utf-8")
+    farm.pack(cohort["tracks"])
+    farm.ask({"cmd": "submit", "worker": machine, "job": job_name, "args": train_args})
+    return {
+        "ok": True,
+        "job": job_name,
+        "modelDir": model_store.rel_display(mdir),
+        "outputDir": model_store.rel_display(out_dir),
+        "text": (f"已派发底模训练任务 {job_name}（架构 {arch}，覆盖 {cohort['tracksCount']} 图 × "
+                 f"{cohort['kartsCount']} 车，共 {cohort['totalEntries']} 组，计划 {hours:g} 小时）。\n"
+                 f"存储目录：{model_store.rel_display(mdir)}（产出：{model_store.rel_display(out_dir)}）"),
+    }
+
+
+def submit_lora_job(body, data):
+    """Validate and submit a LoRA fine-tuning task nested under `models/<base>/loras/<lora>/`."""
+    machine, err = _pick_submit_machine(body, data)
+    if err:
+        return {"ok": False, "text": err}
+    base_name = model_store._normalize_base_name(str(body.get("baseModel") or ""))
+    if not base_name:
+        return {"ok": False, "text": "请先选择一个可用的底模（Base Model）。"}
+    base_job = data["jobs"].get(base_name)
+    base_pt = model_store.weight_path(base_name, "best.pt", job=base_job, runs_dir=farm.RUNS)
+    if not base_pt.is_file():
+        base_pt = model_store.weight_path(base_name, "last.pt", job=base_job, runs_dir=farm.RUNS)
+    if not base_pt.is_file():
+        return {"ok": False, "text": f"底模 {base_name} 还没有已保存的权重文件（best.pt / last.pt）。"}
+    try:
+        info = model_registry.inspect_checkpoint(base_pt)
+        arch = info["arch"]
+    except Exception as error:
+        return {"ok": False, "text": f"无法读取底模 {base_name} 的架构信息：{error}"}
+
+    try:
+        hours = float(body.get("hours") or 1.5)
+        if not 0.05 <= hours <= 24:
+            return {"ok": False, "text": "LoRA 微调时长要在 0.05 到 24 小时之间。"}
+        repeat = int(body.get("repeat") or frequency.DEFAULT_REPEAT)
+        if not frequency.valid(repeat):
+            return {"ok": False, "text": "操作频率超出范围，刷新网页后再试。"}
+        lora_rank = int(body.get("loraRank") or 16)
+        lora_alpha = float(body.get("loraAlpha") or (lora_rank * 2))
+        lora_scope = str(body.get("loraScope") or ("foundation_track" if arch.startswith("foundation_") else "actor_only"))
+        lora_lr = float(body.get("lr") or 5e-4)
+        import lora as lora_mod
+        lora_mod.LoRAConfig(rank=lora_rank, alpha=lora_alpha, scope=lora_scope).validate()
+    except (TypeError, ValueError) as error:
+        return {"ok": False, "text": str(error)}
+
+    # Default single-target mode, with optional small-batch multi-target cohort
+    multi_target = bool(body.get("multiTarget")) and (body.get("tracks") or body.get("customLoadouts"))
+    if multi_target:
+        try:
+            cohort = cohort_preview(body)["cohort"]
+        except ValueError as error:
+            return {"ok": False, "text": str(error)}
+    else:
+        track = str(body.get("track") or "")
+        track_row = next((r for r in tracks() if r["track"].lower() == track.lower()), None)
+        if not track_row:
+            return {"ok": False, "text": "请选择一张可训练的目标赛道。"}
+        kart = int(body.get("kart") or 0)
+        kart_entry = next((entry for entry in karts() if entry["id"] == kart), None)
+        if not kart_entry:
+            return {"ok": False, "text": "车型不认识，刷新网页再选一次。"}
+        try:
+            race = request_race(body)
+        except ValueError as error:
+            return {"ok": False, "text": str(error)}
+        cohort = cohort_builder.single_entry_cohort(
+            track=track_row["track"], kart=kart,
+            build=race_options.build_of(race), pet=race_options.pet_of(race),
+            laps=int(track_row.get("laps") or 2), race=race,
+            track_name=track_row.get("name") or track_row["track"],
+            kart_name=kart_entry.get("name") or f"车型 {kart}",
+            client_dir=newmap.CLIENT,
+        )
+    if not cohort["entries"]:
+        return {"ok": False, "text": "LoRA 目标组合为空，请先选择赛道与车型。"}
+
+    first = cohort["entries"][0]
+    raw_name = str(body.get("name") or "").strip()
+    pet_tag = f"-fp{first['pet']}" if first.get("pet") else ""
+    default_slug = f"lora-{first['track']}-k{first['kart']}{pet_tag}-r{lora_rank}"
+    job_name = _unique_job_name(raw_name or default_slug, data["jobs"])
+    seed = body.get("seed")
+    if seed is None or seed == "":
+        seed = secrets.randbelow(1_000_000)
+    seed = int(seed)
+
+    base_pack_name = f"base-{base_name}.pt"
+    cohort_file = f"cohort-{job_name}.json"
+    train_args = [
+        "--train-mode", "lora",
+        "--base-model", base_name,
+        "--init", base_pack_name,
+        "--arch", arch,
+        "--map", first["track"],
+        "--kart", str(first["kart"]),
+        "--hours", f"{hours:g}",
+        "--rules", str(newmap.RULES),
+        "--cohort-spec", cohort_file,
+        "--lora-rank", str(lora_rank),
+        "--lora-alpha", f"{lora_alpha:g}",
+        "--lora-scope", lora_scope,
+        "--lora-lr", f"{lora_lr:g}",
+        "--seed", str(seed),
+        *race_options.cli_args(cohort["mode"], cohort["speedVersion"], cohort["speedTier"],
+                               first.get("build", ""), first.get("pet", 0)),
+    ]
+    if repeat != frequency.DEFAULT_REPEAT:
+        train_args += ["--repeat", str(repeat)]
+
+    job_meta = {"train_mode": "lora", "base_model": base_name, "arch": arch}
+    mdir = model_store.resolve_model_dir(job_name, job_meta, runs_dir=farm.RUNS, create=True)
+    out_dir = model_store.output_dir(job_name, job_meta, runs_dir=farm.RUNS, create=True)
+    cohort_json = json.dumps(cohort, indent=2, ensure_ascii=False)
+    (out_dir / "cohort_spec.json").write_text(cohort_json, "utf-8")
+    model_store.write_manifest(mdir, {
+        "name": job_name, "kind": "lora", "arch": arch, "baseModel": base_name,
+        "loraRank": lora_rank, "loraAlpha": lora_alpha, "loraScope": lora_scope,
+        "map": first["track"], "kart": first["kart"], "build": first.get("build", ""), "pet": first.get("pet", 0),
+        "cohortSummary": {k: cohort[k] for k in ("totalEntries", "tracksCount", "kartsCount", "buildsCount", "petsCount")},
+    })
+    farm.PACK.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(base_pt, farm.PACK / base_pack_name)
+    (farm.PACK / cohort_file).write_text(cohort_json, "utf-8")
+    farm.pack(cohort["tracks"])
+    farm.ask({"cmd": "submit", "worker": machine, "job": job_name, "args": train_args})
+    return {
+        "ok": True,
+        "job": job_name,
+        "baseModel": base_name,
+        "modelDir": model_store.rel_display(mdir),
+        "outputDir": model_store.rel_display(out_dir),
+        "text": (f"已派发 LoRA 微调任务 {job_name}（基于底模 {base_name} · 架构 {arch} · r={lora_rank} · {hours:g} 小时）。\n"
+                 f"存储目录：{model_store.rel_display(mdir)}（产出：{model_store.rel_display(out_dir)}）"),
+    }
+
+
 def act(body):
     action = body.get("action")
     if action in ("live-stop", "live-restart"):
@@ -2421,6 +2757,10 @@ def act(body):
             return {"ok": False, "text": str(error)}
         return background((action, name), f"最佳模型转 KSV（{name}）", exclusive=True,
                           work_fn=lambda task: best_ksv_export(task, name, source))
+    if action == "train-base":
+        return submit_base_job(body, data)
+    if action == "train-lora":
+        return submit_lora_job(body, data)
     row = next((row for row in tracks() if row["track"] == track), None)
     if action == "continue-job":
         name = str(body.get("job") or "")
@@ -2552,6 +2892,30 @@ def act(body):
             args += ["--repeat", str(repeat)]
         if kart:
             args += ["--kart", str(kart)]  # 0/absent keeps the exact old path: practice kart V1
+        arch = str(body.get("arch") or "").strip()
+        if arch and arch != "mlp_82":
+            try:
+                model_registry.get_backbone(arch)
+            except ValueError as error:
+                return {"ok": False, "text": str(error)}
+            # Non-default single-mode backbone submits directly to farm with --arch so train.py routes to train_unified.
+            job_slug = _unique_job_name(
+                f"{track}-{arch}-k{kart}{race_options.tag(*race)}{frequency.tag(repeat)}", data["jobs"]
+            )
+            seed_val = body.get("seed") if body.get("seed") is not None else secrets.randbelow(1_000_000)
+            direct_args = [
+                "--train-mode", "single", "--arch", arch, "--map", track, "--hours", f"{hours:g}",
+                "--rules", str(newmap.RULES), "--seed", str(int(seed_val)), *race_options.cli_args(*race),
+            ]
+            if repeat != frequency.DEFAULT_REPEAT:
+                direct_args += ["--repeat", str(repeat)]
+            if kart:
+                direct_args += ["--kart", str(kart)]
+            farm.pack([track])
+            farm.ask({"cmd": "submit", "worker": body["machine"], "job": job_slug, "args": direct_args})
+            mdir = model_store.resolve_model_dir(job_slug, {"train_mode": "single", "arch": arch}, runs_dir=farm.RUNS, create=True)
+            return {"ok": True, "job": job_slug,
+                    "text": f"已派发单图任务 {job_slug}（架构 {arch}，{hours:g} 小时），目录：{model_store.rel_display(mdir)}。"}
         if body.get("fromFirst") is not None:
             first = newmap.latest_first_job(track, kart, data, repeat=repeat, race=race)
             if action != "next" or body.get("borrow") is not None or not first or body["fromFirst"] != first:
@@ -2750,6 +3114,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, PAGE_CATALOG.read_bytes(), "text/javascript; charset=utf-8")
             elif url.path == "/panel-task-setup.js":
                 self.reply(200, PAGE_TASK_SETUP.read_bytes(), "text/javascript; charset=utf-8")
+            elif url.path == "/panel-modes.js":
+                self.reply(200, PAGE_MODES.read_bytes(), "text/javascript; charset=utf-8")
             elif url.path == "/panel-novice.js":
                 self.reply(200, PAGE_NOVICE.read_bytes(), "text/javascript; charset=utf-8")
             elif url.path == "/panel-coach.js":
@@ -2766,6 +3132,9 @@ class Handler(BaseHTTPRequestHandler):
                                  "pid": os.getpid(), "started": STARTED})
             elif url.path == "/api/static":
                 self.reply(200, static_catalog())
+            elif url.path == "/api/base-models":
+                self.reply(200, {"baseModels": model_store.list_base_models(hub_jobs=hub_data()["jobs"]),
+                                 "backbones": model_registry.list_backbones()})
             elif url.path == "/api/ksv-library":
                 self.reply(200, ksv_library.scan(force=query.get("force") == "1"))
             elif url.path == "/api/overview":
@@ -3035,20 +3404,40 @@ class Handler(BaseHTTPRequestHandler):
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 self.reply(200, {"ok": True, "text": "已打开修复窗口；完成后回到面板刷新检查。"})
                 return
-            if self.path == "/api/model-import":
+            if self.path == "/api/cohort-preview":
                 if origin and origin not in OWN_ORIGINS:
                     return self.reply(403, {"error": "forbidden"})
                 try:
                     size = int(self.headers.get("Content-Length", 0))
-                    if size <= 0 or size > model_import.MAX_BYTES:
-                        return self.reply(413, {"error": "PT 文件为空或超过 64 MB。"})
+                    if not 0 < size <= 512 * 1024:
+                        raise ValueError("矩阵预览请求过大或为空。")
+                    body = json.loads(self.rfile.read(size))
+                    return self.reply(200, cohort_preview(body))
+                except (ValueError, UnicodeError) as error:
+                    return self.reply(400, {"error": str(error)})
+            if self.path == "/api/model-import":
+                if origin and origin not in OWN_ORIGINS:
+                    return self.reply(403, {"error": "forbidden"})
+                try:
+                    kind = (self.headers.get("X-Model-Kind") or "").strip().lower()
+                    limit = model_import.BASE_MAX_BYTES if kind == "base" else model_import.MAX_BYTES
+                    size = int(self.headers.get("Content-Length", 0))
+                    if size <= 0 or size > limit:
+                        return self.reply(413, {"error": f"PT 文件为空或超过 {limit // (1024 * 1024)} MB。"})
                     if self.headers.get("Content-Type", "").split(";")[0] != "application/octet-stream":
                         return self.reply(400, {"error": "请上传 PT 文件。"})
                     payload = self.rfile.read(size)
                     if len(payload) != size:
                         return self.reply(400, {"error": "上传内容不完整，请重试。"})
-                    result = model_import.import_model(unquote(self.headers.get("X-Model-Filename", "")), payload,
-                        farm.STATE, farm.RUNS, tracks(), {entry["id"] for entry in karts()})
+                    filename = unquote(self.headers.get("X-Model-Filename", ""))
+                    if kind == "base":
+                        result = model_import.import_base_model(
+                            filename, payload, farm.STATE, farm.RUNS,
+                            name_override=unquote(self.headers.get("X-Model-Name", "")),
+                        )
+                    else:
+                        result = model_import.import_model(filename, payload,
+                            farm.STATE, farm.RUNS, tracks(), {entry["id"] for entry in karts()})
                 except ValueError as error:
                     return self.reply(400, {"error": str(error)})
                 return self.reply(200, result)

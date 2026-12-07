@@ -23,6 +23,13 @@ interface AnimatorState {
   root: NodeState;
   nodes: Map<object, number[]>;
   bounds: Map<object, any>;
+  hasMotion: boolean;
+}
+
+export interface ObstacleSensorItem {
+  readonly animator: MovingObstacleAnimator;
+  readonly nodes: Map<object, number[]>;
+  readonly hasMotion: boolean;
 }
 
 export interface ObstacleManager {
@@ -30,6 +37,7 @@ export interface ObstacleManager {
   run(world: any, timeMs: number, step: () => void): void;
   snapshot(): any[];
   reset(timeMs: number): void;
+  sensorStates(): readonly ObstacleSensorItem[];
 }
 
 const IDENTITY_BASIS = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
@@ -123,7 +131,7 @@ export function buildObstacleManager(trackObjects: readonly any[]): ObstacleMana
     const admission = admitMovingObstacle(object as any);
     if (admission.status !== "admit" || admission.collisionTriangleCount === 0) continue;
     const root = buildNode(object.object);
-    states.push({ animator: admission.animator, root, nodes: new Map(), bounds: new Map() });
+    states.push({ animator: admission.animator, root, nodes: new Map(), bounds: new Map(), hasMotion: false });
   }
   const scratch = [0, 0, 0];
   const animators = states.map(state => state.animator);
@@ -146,6 +154,7 @@ export function buildObstacleManager(trackObjects: readonly any[]): ObstacleMana
       paired = false;
       for (const state of states) {
         state.animator.reset();
+        state.hasMotion = false;
         const resetNode = (node: NodeState) => {
           if (node.prs) node.runtime = createPrsRuntime();
           node.children.forEach(resetNode);
@@ -167,13 +176,22 @@ export function buildObstacleManager(trackObjects: readonly any[]): ObstacleMana
       world.obstacleKartPairs = pairs;
       world.obstacleKartPaired = paired;
       world.pendingObstacleTriangles = undefined;
+      const prevLast = states.map(s => s.animator.lastUpdateMs);
       step();
+      for (let i = 0; i < states.length; i++) {
+        if (prevLast[i]! !== 0 && states[i]!.animator.lastUpdateMs !== prevLast[i]!) {
+          states[i]!.hasMotion = true;
+        }
+      }
       surface = world.obstacleSurface;
       paired = world.obstacleKartPaired;
       render(timeMs);
     },
     snapshot() {
       return states.flatMap(state => state.animator.updateSnapshot());
+    },
+    sensorStates() {
+      return states;
     },
   };
 }

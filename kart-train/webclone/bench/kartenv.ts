@@ -21,6 +21,7 @@ import { speedLevelStartForces } from "./src/physics/body-param";
 import { routeSurfaceKind } from "./src/world/route-tag.ts";
 import { kartProfile, type KartProfile } from "./kart-profile";
 import { applyKartBuild } from "./kart-build";
+import { applyFlyingPetAndFinalize } from "./flying-pet";
 import { shortestBranchForks } from "./route-shortcuts";
 import type { RailRegistry } from "./rail-config";
 import { admitStationaryRoads, type StationaryRoadAdmission } from "./stationary-roads";
@@ -287,6 +288,7 @@ export class KartEnv {
   /** Who arms the dual booster; see DualBoost. */
   readonly dualBoost: DualBoost;
   readonly kartItemId: number;
+  readonly flyingPet: number;
   /** Minimum physics ticks (16 ms game time each) a released key must stay up before pressing again (0 = off). */
   readonly minRepressTicks: number;
   readonly repressCooldown = new Int32Array(KEY_ORDER.length);
@@ -306,12 +308,13 @@ export class KartEnv {
    *  engine grade and animations are exported by kart-profiles.ts. engineGrade is a diagnostic override.
    *  kartBuild is the kart's garage build (改装) as a kart-build.ts code; absent or empty is the stock kart. */
   constructor(options: { track: string; trackId?: string; param: string; laps: number; tickMs?: number; speedGrade?: number;
-    engineGrade?: number; kartItemId?: number; kartBuild?: string; shortcutWalls?: boolean; booster?: boolean;
+    engineGrade?: number; kartItemId?: number; kartBuild?: string; flyingPet?: number; shortcutWalls?: boolean; booster?: boolean;
     version?: string; stationaryRoads?: boolean; allowRouteSurfaces?: readonly string[]; railConfig?: RailRegistry;
     virtualWalls?: string; share?: KartEnv; dualBoost?: DualBoost; minRepressTicks?: number }) {
     this.laps = options.laps;
     this.dualBoost = options.dualBoost ?? options.share?.dualBoost ?? "auto";
     this.kartItemId = options.kartItemId ?? options.share?.kartItemId ?? 0;
+    this.flyingPet = Math.max(0, Math.trunc(options.flyingPet ?? options.share?.flyingPet ?? 0));
     this.minRepressTicks = Math.max(0, Math.trunc(options.minRepressTicks ?? options.share?.minRepressTicks ?? 0));
     this.trackId = options.trackId ?? "";
     // A race on a shared track runs at that track's tick length unless it names its own (16 ms, or the 8 ms of an 8 ms 指法).
@@ -385,13 +388,23 @@ export class KartEnv {
     const spec = bundledVehicleSpecCatalog().createVehicleParameters(
       identity, this.speedGrade, profile.body, this.speedVersion as any);
     this.visual = { ...profile.visual };
-    // The game tunes the catalog spec with the garage build first and applies the speed tier to the result.
-    const tuned = applyKartBuild(spec.spec as any, profile.engineGrade, options.kartBuild, this.speedGrade, kartItemId);
+    // The game tunes the catalog spec with the garage build (and optional flying pet via LI) before applying the speed tier.
+    const finalizedSpec = this.flyingPet > 0
+      ? applyFlyingPetAndFinalize(
+          spec.spec as any, profile.engineGrade, options.kartBuild, this.speedGrade,
+          profile.body, this.flyingPet,
+          (value: any) => speedTypeSpec(value, this.speedVersion, this.speedGrade) as any,
+          kartItemId,
+        )
+      : speedLevelStartForces(
+          speedTypeSpec(
+            applyKartBuild(spec.spec as any, profile.engineGrade, options.kartBuild, this.speedGrade, kartItemId) as any,
+            this.speedVersion, this.speedGrade,
+          ) as any,
+          profile.body, this.speedVersion as any, this.speedGrade,
+        );
     this.vehicleArgs = [
-      // The game's speed step also moves the start boost with the level, by the kart file's own start factors.
-      vehiclePhysicsParameters(speedLevelStartForces(speedTypeSpec(tuned as any, this.speedVersion, this.speedGrade) as any,
-        profile.body, this.speedVersion as any, this.speedGrade) as any,
-        this.visual, options.engineGrade ?? profile.engineGrade),
+      vehiclePhysicsParameters(finalizedSpec as any, this.visual, options.engineGrade ?? profile.engineGrade),
       { ...profile.box },
     ];
   }

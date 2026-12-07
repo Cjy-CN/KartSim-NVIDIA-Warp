@@ -23,12 +23,25 @@ def packed(tensor):
     return base64.b64encode(tensor.detach().cpu().numpy().astype("<f4").tobytes()).decode("ascii")
 
 
+def _actor_layer_indices(state):
+    indices = []
+    for key in state:
+        if key.startswith("actor.") and key.endswith(".weight"):
+            parts = key.split(".")
+            if len(parts) == 3 and parts[1].isdigit():
+                indices.append(int(parts[1]))
+    return sorted(indices)
+
+
 def export(model, out, track, name, laps, seconds, source, extra=None):
     ckpt = torch.load(model, map_location="cpu", weights_only=False)
     heads = checkpoint_heads(ckpt)
     state = ckpt["policy"]
+    indices = _actor_layer_indices(state)
+    if not indices:
+        raise SystemExit(f"{model} does not contain sequential MLP actor layers compatible with live-policy.ts")
     layers = []
-    for index in (0, 2, 4):  # Linear, Tanh, Linear, Tanh, Linear
+    for index in indices:  # Linear, Tanh, ..., Linear (supports both 256x2 mlp_82 and 512x3 mlp_82_wide)
         weight, bias = state[f"actor.{index}.weight"], state[f"actor.{index}.bias"]
         layers.append({"rows": weight.shape[0], "cols": weight.shape[1], "w": packed(weight), "b": packed(bias)})
     obs_dim = layers[0]["cols"]
@@ -50,11 +63,13 @@ def reference(model, obs):
     """What the trainer's own code does with these observations: [[steer, accel, drift, booster, exceed], ...]."""
     ckpt = torch.load(model, map_location="cpu", weights_only=False)
     state = ckpt["policy"]
+    indices = _actor_layer_indices(state)
+    last_index = indices[-1]
     x = torch.from_numpy(np.asarray(obs, dtype=np.float32))
     x = ((x - state["obs_mean"]) / (state["obs_var"].sqrt() + 1e-6)).clamp(-8, 8)
-    for index in (0, 2, 4):
+    for index in indices:
         x = x @ state[f"actor.{index}.weight"].T + state[f"actor.{index}.bias"]
-        if index != 4:
+        if index != last_index:
             x = torch.tanh(x)
     return torch.stack([torch.softmax(part, -1).argmax(-1) for part in x.split(checkpoint_heads(ckpt), dim=-1)], -1).tolist()
 

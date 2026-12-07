@@ -16,8 +16,9 @@ CACHE = ROOT / ".cache"
 TOOLS = ROOT / ".tools"
 LOGS = ROOT / "logs"
 VENV = ROOT / ".venv"
+MODELS = ROOT / "models"
 PANEL_APPLICATION = "kart-customer-panel"
-PANEL_CONTRACT = 18  # 18: serves panel-coach.js, /api/coach and the coach-* actions (AI 教练)
+PANEL_CONTRACT = 19  # 19: three training modes (single/base/lora), 126 flying pets, models/<name>/output layout
 
 API = WEBCLONE / "api"
 BENCH = WEBCLONE / "bench"

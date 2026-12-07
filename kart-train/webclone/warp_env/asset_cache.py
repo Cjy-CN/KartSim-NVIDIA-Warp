@@ -84,8 +84,11 @@ def ensure_exporter_bundle(client_dir: Path = CLIENT) -> Path:
         shutil.copyfile(src, dst)
     # Rebuild whenever export-warp-assets.ts or core bench sources changed
     deps = [dst]
-    for name in ("kartenv.ts", "kartrl.ts", "rail-config.ts", "finish-context.ts", "obstacle-scene.ts"):
+    for name in ("kartenv.ts", "kartrl.ts", "foundation-sensors.ts", "ray-grid.ts", "rail-config.ts", "finish-context.ts", "obstacle-scene.ts", "kart-build.ts", "flying-pet.ts"):
+        src_dep = BENCH / name
         p = client_dir / name
+        if src_dep.is_file() and (not p.exists() or p.read_bytes() != src_dep.read_bytes()):
+            shutil.copyfile(src_dep, p)
         if p.exists():
             deps.append(p)
     newest = max(p.stat().st_mtime for p in deps)
@@ -138,6 +141,7 @@ def compute_cache_key(
     equal_branches: bool,
     virtual_walls: str,
     dual_boost: str,
+    flying_pet: int = 0,
     client_dir: Path = CLIENT,
 ) -> str:
     h = hashlib.sha256()
@@ -166,6 +170,11 @@ def compute_cache_key(
         "equalBranches": bool(equal_branches),
         "dualBoost": str(dual_boost or "auto"),
     }
+    if int(flying_pet or 0) > 0:
+        cfg["flyingPet"] = int(flying_pet)
+        pets_json = client_dir / "flying-pets.json"
+        if pets_json.is_file():
+            h.update(pets_json.read_bytes())
     h.update(json.dumps(cfg, sort_keys=True, ensure_ascii=False).encode("utf-8"))
     return h.hexdigest()[:24]
 
@@ -197,6 +206,7 @@ def load_or_export_assets(
     equal_branches: bool = False,
     virtual_walls: str = "",
     dual_boost: str = "auto",
+    flying_pet: int = 0,
     client_dir: Path = CLIENT,
     cache_dir: Path = CACHE_DIR,
     force_export: bool = False,
@@ -217,6 +227,7 @@ def load_or_export_assets(
         equal_branches=equal_branches,
         virtual_walls=virtual_walls,
         dual_boost=dual_boost,
+        flying_pet=flying_pet,
         client_dir=client_dir,
     )
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -240,6 +251,7 @@ def load_or_export_assets(
             "1" if equal_branches else "0",
             str(Path(virtual_walls).resolve()) if virtual_walls else "",
             str(dual_boost or "auto"),
+            str(int(flying_pet or 0)),
         ]
         _run_node(argv, client_dir)
     return load_binary_bundle(prefix, key)

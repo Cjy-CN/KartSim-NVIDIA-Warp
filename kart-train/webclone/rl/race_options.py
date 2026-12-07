@@ -13,6 +13,7 @@ apart by it in the same way as by mode and speed.
 
 from __future__ import annotations
 
+import flying_pet
 import kart_build
 
 DEFAULT_MODE = "个人"
@@ -63,11 +64,16 @@ SPEED_TAGS = {
 _TAG_TO_SPEED = {(version, tag): (version, tier) for (version, tier), tag in SPEED_TAGS.items()}
 # Longest first so parsing cn-inf2 never leaves a stray 2 after cn-inf.
 MARKERS = tuple(sorted({"team", *SPEED_TAGS.values()}, key=lambda value: (-len(value), value)))
-TAG_PATTERN = "(?:" + "|".join(MARKERS) + "|" + kart_build.MARKER_PATTERN + ")"
+TAG_PATTERN = "(?:" + "|".join(MARKERS) + "|" + kart_build.MARKER_PATTERN + "|" + flying_pet.MARKER_PATTERN + ")"
 
 
-def normalize(mode=None, version=None, tier=None, build=None):
-    """Return and validate the canonical race: (mode, version, tier), plus the build code of a built kart."""
+def normalize(mode=None, version=None, tier=None, build=None, pet=None):
+    """Return and validate the canonical race tuple.
+
+    - Stock kart, no flying pet: ``(mode, version, tier)`` (3-tuple, byte-compatible with DEFAULT)
+    - Built kart, no flying pet: ``(mode, version, tier, build)`` (4-tuple)
+    - Equipped flying pet: ``(mode, version, tier, build, pet)`` (5-tuple, ``build`` is ``""`` when stock)
+    """
     mode = mode or DEFAULT_MODE
     version = version or DEFAULT_VERSION
     tier = tier or DEFAULT_TIER
@@ -78,6 +84,9 @@ def normalize(mode=None, version=None, tier=None, build=None):
     if tier not in SPEEDS[version]:
         raise ValueError(f"{version} 没有速度档 {tier}。可用：{'、'.join(SPEEDS[version])}")
     build = kart_build.normalize(build)
+    pet = flying_pet.normalize(pet)
+    if pet:
+        return (mode, version, tier, build, pet)
     return (mode, version, tier, build) if build else (mode, version, tier)
 
 
@@ -86,20 +95,30 @@ def build_of(race):
     return race[3] if race is not None and len(race) > 3 else ""
 
 
+def pet_of(race):
+    """The flying-pet itemId of a race, 0 for no flying pet."""
+    return int(race[4]) if race is not None and len(race) > 4 else 0
+
+
 def fields(race):
-    """The race as the keys every saved row uses; ``build`` is only written for a built kart."""
+    """The race as the keys every saved row uses; ``build`` and ``pet`` are only written when non-default."""
     race = normalize(*race)
     row = {"mode": race[0], "speedVersion": race[1], "speedTier": race[2]}
     if build_of(race):
         row["build"] = build_of(race)
+    if pet_of(race):
+        row["pet"] = pet_of(race)
     return row
 
 
 def from_row(row, default=None):
     """The race a saved row (driver file, sidecar, page request) describes; absent keys are the defaults."""
     row = row if isinstance(row, dict) else {}
+    pet = row.get("pet") if "pet" in row else row.get("flyingPet")
+    if isinstance(pet, dict):
+        pet = pet.get("itemId") if pet.get("equipped") else 0
     try:
-        return normalize(row.get("mode"), row.get("speedVersion"), row.get("speedTier"), row.get("build"))
+        return normalize(row.get("mode"), row.get("speedVersion"), row.get("speedTier"), row.get("build"), pet)
     except ValueError:
         if default is None:
             raise
@@ -112,14 +131,15 @@ def option(args, name, default=""):
 
 
 def from_args(args):
-    """Read a job's three options; old jobs without them are the default race."""
+    """Read a job's race options; old jobs without them are the default race."""
     return normalize(option(args, "--mode", DEFAULT_MODE),
                      option(args, "--speed-version", DEFAULT_VERSION),
                      option(args, "--speed-tier", DEFAULT_TIER),
-                     option(args, "--kart-build", ""))
+                     option(args, "--kart-build", ""),
+                     option(args, "--flying-pet", "0"))
 
 
-def speed(mode=None, version=None, tier=None, build=None):
+def speed(mode=None, version=None, tier=None, build=None, pet=None):
     _, version, tier = normalize(mode, version, tier)
     return SPEEDS[version][tier]
 
@@ -129,9 +149,12 @@ def booster(mode=None):
     return BOOSTER[mode]
 
 
-def tag(mode=None, version=None, tier=None, build=None, separator="-"):
-    """Filename/job suffix. Empty for the default race with the stock kart."""
-    mode, version, tier, *built = normalize(mode, version, tier, build)
+def tag(mode=None, version=None, tier=None, build=None, pet=None, separator="-"):
+    """Filename/job suffix. Empty for the default race with the stock kart and no flying pet."""
+    race = normalize(mode, version, tier, build, pet)
+    mode, version, tier = race[:3]
+    built = build_of(race)
+    pet_id = pet_of(race)
     parts = []
     if mode != DEFAULT_MODE:
         parts.append("team")
@@ -139,24 +162,36 @@ def tag(mode=None, version=None, tier=None, build=None, separator="-"):
     if marker:
         parts.append(marker)
     if built:
-        parts.append(kart_build.MARKER + built[0])
+        parts.append(kart_build.MARKER + built)
+    if pet_id:
+        parts.append(f"{flying_pet.MARKER}{pet_id}")
     return "".join(separator + part for part in parts)
 
 
-def label(mode=None, version=None, tier=None, build=None):
-    mode, version, tier, *built = normalize(mode, version, tier, build)
-    return f"{mode} · {version} · {tier}" + (f" · 改装 {kart_build.label(built[0])}" if built else "")
+def label(mode=None, version=None, tier=None, build=None, pet=None):
+    race = normalize(mode, version, tier, build, pet)
+    mode, version, tier = race[:3]
+    built, pet_id = build_of(race), pet_of(race)
+    return (f"{mode} · {version} · {tier}"
+            + (f" · 改装 {kart_build.label(built)}" if built else "")
+            + (f" · 飞宠 {flying_pet.short(pet_id)}" if pet_id else ""))
 
 
-def short_label(mode=None, version=None, tier=None, build=None):
-    mode, version, tier, *built = normalize(mode, version, tier, build)
+def short_label(mode=None, version=None, tier=None, build=None, pet=None):
+    race = normalize(mode, version, tier, build, pet)
+    mode, version, tier = race[:3]
+    built, pet_id = build_of(race), pet_of(race)
     text = f"{mode} · {tier}" if version == DEFAULT_VERSION else f"{mode} · {version} · {tier}"
-    return text + (f" · 改装 {kart_build.short(built[0])}" if built else "")
+    return (text
+            + (f" · 改装 {kart_build.short(built)}" if built else "")
+            + (f" · 飞宠 {flying_pet.short(pet_id)}" if pet_id else ""))
 
 
-def cli_args(mode=None, version=None, tier=None, build=None):
+def cli_args(mode=None, version=None, tier=None, build=None, pet=None):
     """Only non-default values are written, preserving the old argument list."""
-    mode, version, tier, *built = normalize(mode, version, tier, build)
+    race = normalize(mode, version, tier, build, pet)
+    mode, version, tier = race[:3]
+    built, pet_id = build_of(race), pet_of(race)
     result = []
     if mode != DEFAULT_MODE:
         result += ["--mode", mode]
@@ -165,7 +200,9 @@ def cli_args(mode=None, version=None, tier=None, build=None):
     if tier != DEFAULT_TIER:
         result += ["--speed-tier", tier]
     if built:
-        result += ["--kart-build", built[0]]
+        result += ["--kart-build", built]
+    if pet_id:
+        result += ["--flying-pet", str(pet_id)]
     return result
 
 
@@ -173,6 +210,7 @@ def from_markers(markers):
     """Decode the race markers found in a filename."""
     mode, version, tier = DEFAULT
     build = ""
+    pet_id = 0
     for marker in markers:
         if marker == "team":
             mode = "组队"
@@ -180,10 +218,13 @@ def from_markers(markers):
         if kart_build.from_marker(marker):
             build = kart_build.from_marker(marker)
             continue
+        if flying_pet.from_marker(marker):
+            pet_id = flying_pet.from_marker(marker)
+            continue
         found = next((value for (_, tagged), value in _TAG_TO_SPEED.items() if tagged == marker), None)
         if found:
             version, tier = found
-    return normalize(mode, version, tier, build)
+    return normalize(mode, version, tier, build, pet_id)
 
 
 def split_markers(text):

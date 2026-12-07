@@ -7,6 +7,9 @@ node_modules/
 # Downloaded game resources and upstream checkout
 /.cache/
 /.tools/
+/webclone/.cache/
+/webclone/warp_env/.cache/
+/webclone/bench/flying-pets.json
 /webclone/site/
 /webclone/state.json
 /webclone/KartSim-src/
@@ -15,6 +18,16 @@ node_modules/
 /webclone/probe2/*.bin
 
 # Local training results, recordings, worker identities, and generated packages
+/models/
+/output/
+/webclone/models/
+/webclone/rl/models/
+/webclone/rl/output/
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+*.tmp
 /webclone/rl/ghosts/
 /webclone/rl/runs/
 /webclone/rl/for-game/

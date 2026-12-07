@@ -1,4 +1,22 @@
 // Task selection: picker paging, map/kart dialogs and the new-task dialog.
+const flyingPetsCatalog = () => S.staticCatalog?.flyingPets || [];
+const taskPetNow = () => {
+  const value = Number((S.taskDraft || {}).pet || 0);
+  return Number.isInteger(value) && value > 0 ? value : 0;
+};
+const petShortName = id => {
+  const n = Number(id || 0);
+  if (!n) return "";
+  const row = flyingPetsCatalog().find(item => item.id === n);
+  return row ? row.name : `飞宠 #${n}`;
+};
+const petSummaryText = id => {
+  const n = Number(id || 0);
+  if (!n) return "无飞宠（默认）";
+  const row = flyingPetsCatalog().find(item => item.id === n);
+  if (!row) return `飞宠 #${n}`;
+  return row.summary ? `${row.name}（${row.summary}）` : row.name;
+};
 const taskFrequencyNow = () => taskFrequency((S.taskDraft || TASK_DEFAULTS).freq).value;
 const taskRepeatNow = () => taskRepeat(taskFrequencyNow());
 const taskRaceNow = () => {
@@ -6,10 +24,22 @@ const taskRaceNow = () => {
   const race = { mode: draft.mode || TASK_DEFAULTS.mode,
     speedVersion: SPEED_TIERS[draft.speedVersion] ? draft.speedVersion : TASK_DEFAULTS.speedVersion,
     speedTier: draft.speedTier || TASK_DEFAULTS.speedTier };
-  // The selected kart's garage build rides along as a fourth setting; the stock kart sends exactly what it always did.
+  // The selected kart's garage build and flying pet ride along only when non-default, preserving legacy default queries.
   const build = taskBuildNow();
-  return build ? { ...race, build } : race;
+  const pet = taskPetNow();
+  if (build) race.build = build;
+  if (pet > 0) race.pet = pet;
+  return race;
 };
+function setTaskPet(value) {
+  const parsed = Number.parseInt(String(value || "0"), 10);
+  const pet = Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+  S.taskDraft = { ...defaultTaskDraft(S.track, S.kart), ...(S.taskDraft || {}), track: S.track, kart: S.kart, pet };
+  if (!pet) delete S.taskDraft.pet;
+  renderTaskPickers();
+  syncTaskPrimary();
+  if (typeof renderStorageHint === "function") renderStorageHint();
+}
 function setTaskFrequency(value) {
   S.taskDraft = { ...defaultTaskDraft(S.track, S.kart), ...(S.taskDraft || {}), track: S.track, kart: S.kart,
     freq: taskFrequency(value).value };
@@ -69,6 +99,18 @@ function renderTaskPickers() {
     freqSelect.innerHTML = TASK_FREQUENCIES.map(row =>
       `<option value="${row.value}"${row.value === entry.value ? ' id="taskFreqValue" selected' : ''}>${esc(taskFrequencyLabel(row))}</option>`).join("");
     freqSelect.value = entry.value;
+  }
+  const petSelect = $("#taskPetSelect");
+  if (petSelect) {
+    const pet = taskPetNow();
+    const pets = flyingPetsCatalog();
+    const rows = pets.length ? pets : [{ id: 0, name: "无飞宠（默认）", summary: "" }];
+    petSelect.title = pet > 0 ? `当前飞宠：${petSummaryText(pet)}` : "选择飞宠物理加成；无飞宠保持原车与改装物理";
+    petSelect.innerHTML = rows.map(row => {
+      const label = row.id === 0 ? "无飞宠（默认）" : `#${row.id} ${row.name}${row.summary ? ` · ${row.summary}` : ""}`;
+      return `<option value="${row.id}"${row.id === pet ? ' id="taskPetValue" selected' : ""}>${esc(label)}</option>`;
+    }).join("");
+    petSelect.value = String(pet);
   }
   const mapPreview = $("#taskMapPreview"), kartPreview = $("#taskKartPreview");
   mapPreview.className = `taskSelectionPreview${track ? "" : " empty"}`;

@@ -26,6 +26,8 @@ export class RayGrid {
   private readonly x0: number; private readonly y0: number;
   private readonly width: number; private readonly height: number;
   private mark = 0;
+  /** Winning static triangle index of the most recent `queryBest` call (`-1` on miss). */
+  lastTri = -1;
 
   constructor(surface: { triangles: readonly any[]; cells: Map<number, number[]> }) {
     const triangles = surface.triangles, n = triangles.length;
@@ -107,6 +109,7 @@ export class RayGrid {
     if (++this.mark === 0xffffffff) { stamp.fill(0); this.mark = 1; }
     const mark = this.mark;
     let best = Number.POSITIVE_INFINITY;
+    let bestTri = -1;
     for (let y = minY; y <= maxY; y++) {
       for (let x = minX; x <= maxX; x++) {
         const cell = y * this.width + x;
@@ -134,10 +137,11 @@ export class RayGrid {
           const v = f32(f32(f32(f32(mx * cx) + f32(my * cy)) + f32(mz * cz)) * inv);
           if (v < 0 || f32(u + v) > 1) continue;
           const fraction = f32(f32(f32(f32(acx * cx) + f32(acy * cy)) + f32(acz * cz)) * inv);
-          if (fraction >= 0 && fraction <= 1 && !(fraction > best)) best = fraction;
+          if (fraction >= 0 && fraction <= 1 && !(fraction > best)) { best = fraction; bestTri = index; }
         }
       }
     }
+    this.lastTri = bestTri;
     return best;
   }
 }

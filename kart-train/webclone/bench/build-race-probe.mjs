@@ -1,6 +1,6 @@
 // Bundle the experiment against an installed, pinned client without modifying that client.
 // Usage: node webclone/bench/build-race-probe.mjs <client-directory> <output-directory>
-import { readFileSync, mkdirSync, copyFileSync } from "node:fs";
+import { readFileSync, mkdirSync, copyFileSync, existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -61,6 +61,9 @@ if (!collisionSource.includes("function Pi0(n, e, t, i = 1, r = 1)"))
 
 mkdirSync(output, { recursive: true });
 copyFileSync(path.join(client, "kart-profiles.json"), path.join(output, "kart-profiles.json"));
+if (existsSync(path.join(client, "flying-pets.json"))) {
+  copyFileSync(path.join(client, "flying-pets.json"), path.join(output, "flying-pets.json"));
+}
 await build({
   entryPoints: [path.join(here, "race-probe.ts"), path.join(here, "race-probe-check.ts")],
   outdir: output, outExtension: { ".js": ".mjs" },

@@ -1107,3 +1107,92 @@ section { scroll-margin-top: calc(var(--top-height) + 16px); }
 .novicePlanCoach > i { width: 22px; height: 16px; font-size: 10px; }
 .coachTool.on { border-color: #2f6b52; color: var(--good); }
 @media(max-width:560px) { .nextChoices, .nextChoices.three, .coachFields { grid-template-columns: minmax(0, 1fr); } .continueDialog .continueSlider { grid-template-columns: minmax(0, 1fr) 150px; } }
+
+/* ---- 3-Mode Training Switcher, Base/LoRA Studios, Storage Hints & CLI Modal ---- */
+.trainModeBar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 0 0 10px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 11px; background: var(--card); }
+.trainModeSwitch button { min-width: 112px; padding: 6px 14px; font-size: 13px; font-weight: 700; }
+.trainModeSwitch button[aria-pressed="true"] { color: #d8ebff; border-color: #4f8cd1; background: linear-gradient(180deg, #21456e, #16304e); box-shadow: inset 0 0 0 1px #7db1ff30; }
+.modelStorageHint { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 12px; color: var(--dim); }
+.modelStorageHint code { padding: 2px 7px; border: 1px solid #2a3a4e; border-radius: 6px; background: var(--inset); color: #a7ccf8; font: 11.5px/1.4 Consolas, monospace; }
+.storageTag { padding: 2px 8px; border-radius: 999px; border: 1px solid #355880; background: #13253a; color: #9fc8f8; font-size: 11px; font-weight: 650; }
+body[data-train-mode="base"] .taskLevelBar, body[data-train-mode="lora"] .taskLevelBar,
+body[data-train-mode="base"] .taskSetupTop, body[data-train-mode="lora"] .taskSetupTop,
+body[data-train-mode="base"] .taskDraftNote, body[data-train-mode="lora"] .taskDraftNote,
+body[data-train-mode="base"] #novicePlans, body[data-train-mode="lora"] #novicePlans,
+body[data-train-mode="base"] #noviceHelp, body[data-train-mode="lora"] #noviceHelp,
+body[data-train-mode="base"] #hint, body[data-train-mode="lora"] #hint,
+body[data-train-mode="base"] #train, body[data-train-mode="lora"] #train,
+body[data-train-mode="base"] #customHome, body[data-train-mode="lora"] #customHome,
+body[data-train-mode="base"] .taskPrimaryDock, body[data-train-mode="lora"] .taskPrimaryDock { display: none !important; }
+.modeStudio { display: grid; gap: 12px; }
+.modeSection { padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+.modeSectionHead { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.modeSectionHead h3 { margin: 0; font-size: 14px; font-weight: 700; color: var(--text); }
+.modeSectionHead code { color: #9fc8f8; font-family: Consolas, monospace; font-size: 12px; }
+.modeFields { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.modeFields.compact { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.modeFields .field.wide { grid-column: span 2; }
+.modeFields .field { display: grid; gap: 5px; align-content: start; min-width: 0; }
+.modeFields .field b { font-size: 12.5px; color: #c7d5e6; }
+.modeFields .field span { font-size: 11.5px; color: var(--dim); line-height: 1.45; }
+.modeFields .field input, .modeFields .field select { width: 100%; min-width: 0; }
+.inlinePair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.matrixGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.matrixCard { display: grid; gap: 8px; align-content: start; padding: 11px 12px; border: 1px solid var(--line-soft); border-radius: 10px; background: var(--inset); }
+.matrixCard.wide { grid-column: 1 / -1; }
+.matrixCardHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.matrixQuick { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.matrixChips { display: flex; flex-wrap: wrap; gap: 6px; }
+.matrixChip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border: 1px solid #2b3f57; border-radius: 999px; background: #122031; color: #d5e5f7; font-size: 12px; }
+.matrixChip button { padding: 0 3px; border: 0; background: transparent; color: #8da6c2; line-height: 1; font-size: 13px; }
+.matrixChip button:hover { color: #ff9c96; background: transparent; }
+.presetGrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.presetPill { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--card); cursor: pointer; }
+.presetPill:hover { border-color: #3d5a7c; }
+.presetPill span { display: grid; gap: 2px; min-width: 0; }
+.presetPill b { font-size: 12.5px; color: var(--text); }
+.presetPill small { font-size: 11px; color: var(--dim); line-height: 1.35; }
+.customAddBar { display: grid; grid-template-columns: 1.3fr .7fr 1.1fr .8fr .6fr auto; gap: 8px; align-items: center; }
+.customLoadoutList { display: grid; gap: 6px; margin-top: 8px; }
+.customLoadoutRow { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 10px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--inset); font-size: 12px; }
+.cohortTableWrap { max-height: 240px; overflow: auto; border: 1px solid var(--line-soft); border-radius: 9px; }
+.cohortTable { width: 100%; border-collapse: collapse; font-size: 12px; }
+.cohortTable th, .cohortTable td { padding: 6px 10px; border-bottom: 1px solid var(--line-soft); text-align: left; }
+.cohortTable th { position: sticky; top: 0; background: #131c27; color: var(--dim); }
+.cohortTable .num { text-align: right; font-family: Consolas, monospace; }
+.modeSubmitBar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
+.modeSubmitBtn { min-height: 40px; padding: 8px 20px; font-size: 14px; }
+.batchPickerDialog { width: min(840px, calc(100vw - 24px)); max-height: calc(100dvh - 40px); overflow: hidden; }
+.batchPickerBody { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; height: min(640px, calc(100dvh - 120px)); }
+.batchPickerTools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--card); }
+.batchPickerTools input[type=search] { flex: 1 1 240px; min-width: 180px; }
+.batchPickerList { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); align-content: start; gap: 8px; padding: 12px 16px; overflow: auto; background: var(--inset); }
+.batchItem { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); cursor: pointer; }
+.batchItem.on { border-color: var(--accent); background: #13253a; }
+.batchItem span { display: grid; gap: 2px; min-width: 0; }
+.batchItem b { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.batchItem small { font-size: 11px; color: var(--dim); line-height: 1.35; }
+.cliBlock { display: grid; gap: 6px; margin-bottom: 12px; }
+.cliBlockHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12.5px; }
+.cliCode { margin: 0; padding: 10px 12px; border: 1px solid #2b3f57; border-radius: 8px; background: #0b1118; color: #bfe0ff; font: 12px/1.55 Consolas, monospace; white-space: pre-wrap; word-break: break-all; }
+.modeBadge { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; border: 1px solid #355880; background: #13253a; color: #9fc8f8; }
+.modeBadge.base { border-color: #6b52a8; background: #22183a; color: #d3b8ff; }
+.modeBadge.lora { border-color: #2f7d5f; background: #102a20; color: #84e8bf; }
+.modeStrategyBar, .strategyGuide { margin: 8px 0 12px; border: 1px solid #2b3f57; border-radius: 10px; background: linear-gradient(180deg, #111b27 0%, #0d1520 100%); overflow: hidden; }
+.modeStrategyBar summary, .strategyGuide summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 14px; cursor: pointer; font-size: 12.5px; color: #cfe3fb; user-select: none; list-style: none; }
+.modeStrategyBar summary::-webkit-details-marker, .strategyGuide summary::-webkit-details-marker { display: none; }
+.modeStrategyBar summary small, .strategyGuide summary small { color: var(--dim); font-size: 11.5px; }
+.modeStrategyBar[open] summary, .strategyGuide[open] summary { border-bottom: 1px solid var(--line-soft); }
+.strategyBody { display: grid; gap: 10px; padding: 12px 14px; }
+.strategyGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; padding: 12px 14px; }
+.strategyBody .strategyGrid { padding: 0; }
+.strategyGrid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.strategyCard { display: grid; align-content: start; gap: 5px; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: 8px; background: rgba(12, 19, 28, 0.78); font-size: 12px; line-height: 1.5; color: #c7d4e4; }
+.strategyHead { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; color: var(--text); font-size: 12.5px; }
+.strategyCard p, .strategyCard ul { margin: 0; }
+.strategyCard ul { padding-left: 16px; display: grid; gap: 3px; }
+.strategyAdvice { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 12px; border: 1px solid #2f557d; border-radius: 8px; background: #102133; font-size: 12px; line-height: 1.45; color: #d5e8ff; }
+.strategyAdvice.warn { border-color: #826228; background: #261d0d; color: #f7dca1; }
+.strategyActions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+@media(max-width:1050px) { .modeFields, .presetGrid, .strategyGrid, .strategyGrid.three { grid-template-columns: repeat(2, minmax(0, 1fr)); } .matrixGrid { grid-template-columns: 1fr; } .customAddBar { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media(max-width:640px) { .modeFields, .presetGrid, .strategyGrid, .strategyGrid.three { grid-template-columns: 1fr; } .modeFields .field.wide { grid-column: auto; } }

@@ -1024,7 +1024,10 @@ def step_obstacles_post_kart(
             center = wp.vec3(cx_sum / inv_t, cy_sum / inv_t, cz_sum / inv_t)
         obs_anim_reg_center[e, a] = center
         obs_anim_last_ms[e, a] = now_ms
-        obs_has_prev[e, a] = 1
+        next_has_p = has_p if has_p > 0 else 1
+        if has_p != 0 and elapsed_u != wp.uint32(0):
+            next_has_p = 2
+        obs_has_prev[e, a] = next_has_p
 
         # Pass B: compute obstacleTriangleRadius around center
         max_sq = float(0.0)

@@ -48,14 +48,21 @@ import load_balance
 HERE = Path(__file__).resolve().parent
 if str(HERE.parent) not in sys.path:
     sys.path.insert(0, str(HERE.parent))
+if str(HERE.parent / "rl") not in sys.path:
+    sys.path.insert(0, str(HERE.parent / "rl"))
 import config
+import model_store
 
 PACK = config.FARM_PACK
 STATE = config.FARM_STATE
 RUNS = config.FARM_RUNS
 PORT = config.FARM_PORT
 NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-UPLOADS = {"log.txt", "progress.csv", "config.json", "best.pt", "last.pt", "eval.pt", "farthest.pt"}
+UPLOADS = {
+    "log.txt", "progress.csv", "config.json", "cohort_spec.json", "metrics.jsonl", "manifest.json",
+    "best.pt", "last.pt", "eval.pt", "farthest.pt", "best_lora.pt", "last_lora.pt",
+    "best.ksv", "best_fingering.json",
+}
 RECORD_UPLOAD = re.compile(r"^records/[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:ksv|json)$")
 MAX_UPLOAD = 64 << 20
 ACTIVE = ("queued", "running", "stopping")
@@ -535,7 +542,7 @@ class Hub:
         if command == "status":
             lines = []
             for name, job in jobs.items():
-                log = RUNS / name / "log.txt"
+                log = model_store.output_path(name, "log.txt", job=job, runs_dir=RUNS)
                 text = log.read_text("utf-8", "replace").splitlines() if log.exists() else []
                 races = [line for line in text if line.startswith("RACE")]
                 age = f"reported {now - job['report']:.0f} s ago" if job.get("report") and job["status"] in ACTIVE else f"exit={job.get('exit')}"
@@ -625,28 +632,47 @@ class Handler(BaseHTTPRequestHandler):
                 if hub.data["jobs"].get(job, {}).get("worker") != name \
                         or (file not in UPLOADS and not RECORD_UPLOAD.fullmatch(file)):
                     return self.reply(403, {"error": "not your job or not an expected file"})
-                folder = RUNS / job
-                folder.mkdir(parents=True, exist_ok=True)
-                tmp = folder / (file + ".part")
-                tmp.parent.mkdir(parents=True, exist_ok=True)
-                tmp.write_bytes(raw)
-                tmp.replace(folder / file)
+                model_store.store_upload(job, hub.data["jobs"].get(job), file, raw, runs_dir=RUNS)
                 return self.reply(200, {"ok": True})
         self.reply(404, {"error": "not found"})
 
 
 # Python modules the packed trainer imports next to train.py.
-PACK_PYTHON = ("action_space.py", "race_options.py", "kart_build.py", "farm_benchmark.py", "virtual_walls.py", "warp_backend.py")
+PACK_PYTHON = (
+    "action_space.py",
+    "race_options.py",
+    "kart_build.py",
+    "flying_pet.py",
+    "frequency.py",
+    "fingering.py",
+    "pro_model.py",
+    "foundation_model.py",
+    "lora.py",
+    "model_registry.py",
+    "cohort_builder.py",
+    "model_store.py",
+    "train_unified.py",
+    "farm_benchmark.py",
+    "virtual_walls.py",
+    "warp_backend.py",
+)
 
 
 def pack(maps):
     """Copy what a training computer needs into farm/pack (the env server is bundled by rl/train.py)."""
     sys.path.insert(0, str(HERE.parent / "rl"))
+    import flying_pet
     import train
     PACK.mkdir(exist_ok=True)
+    try:
+        flying_pet.ensure_catalog(train.CLIENT, train.BENCH)
+    except (OSError, RuntimeError):
+        pass
     # Maps packed earlier stay in the package, and their files are refreshed with the rest.
     maps = sorted({*maps, *(p.name[:-len("-track.1s")] for p in PACK.glob("*-track.1s"))})
     names = ["env-server.mjs", "practiceV1-param.xml", "kart-profiles.json"]
+    if (train.CLIENT / "flying-pets.json").is_file():
+        names.append("flying-pets.json")
     if (train.CLIENT / "export-warp-assets.mjs").is_file():
         names.append("export-warp-assets.mjs")
     if (train.CLIENT / "result_r01.ksv").is_file():
@@ -727,10 +753,10 @@ def main():
     elif command == "submit" and len(args) >= 3:
         ask({"cmd": "submit", "worker": args[1], "job": args[2], "args": [a for a in args[3:] if a != "--"]})
     elif command == "keep" and len(args) == 2:
-        shutil.copyfile(RUNS / args[1] / "best.pt", PACK / f"{args[1]}.pt")
+        shutil.copyfile(model_store.weight_path(args[1], "best.pt", runs_dir=RUNS), PACK / f"{args[1]}.pt")
         print(f"RESULT {args[1]}.pt is in the training package; continue from it with: --init {args[1]}.pt")
     elif command == "log" and len(args) == 2:
-        log = RUNS / args[1] / "log.txt"
+        log = model_store.output_path(args[1], "log.txt", runs_dir=RUNS)
         lines = log.read_text("utf-8", "replace").splitlines() if log.exists() else []
         print("\n".join([line for line in lines if line.startswith(("RACE", "RESULT", "map="))] + lines[-1:]) or "no log yet")
     else:

@@ -36,8 +36,10 @@ import tempfile
 import time
 from pathlib import Path
 
+import flying_pet
 import frequency
 import kart_build
+import model_store
 import race_options
 import virtual_walls
 
@@ -179,7 +181,7 @@ def option(job, name, default=""):
 
 def races(job_name):
     """(hours into the run, outcome, seconds) of every timed race in a job's log."""
-    log = farm.RUNS / job_name / "log.txt"
+    log = model_store.output_path(job_name, "log.txt", runs_dir=farm.RUNS)
     found = (RACE.match(line) for line in (log.read_text("utf-8", "replace").splitlines() if log.exists() else []))
     return [(float(match[1]), match[2], float(match[3])) for match in found if match]
 
@@ -191,7 +193,7 @@ def race_collision_counts(job_name):
     precision. Use its improvements to distinguish checkpoints with tied display
     times, and keep a later evaluation's count out of an earlier best score.
     """
-    log = farm.RUNS / job_name / "log.txt"
+    log = model_store.output_path(job_name, "log.txt", runs_dir=farm.RUNS)
     best, latest, best_time = None, None, None
     for line in log.read_text("utf-8", "replace").splitlines() if log.exists() else []:
         match = RACE.match(line)
@@ -226,6 +228,26 @@ def old_rules(job):
 def kart_of(job):
     """The kart itemId a job was trained with. 0/absent = practice kart V1 (the original default)."""
     return int(option(job, "--kart", "0") or 0)
+
+
+def pet_of(job):
+    """The flying-pet itemId a job was trained with. 0/absent = no flying pet."""
+    try:
+        return flying_pet.normalize(option(job, "--flying-pet", "0"))
+    except ValueError:
+        return 0
+
+
+def checked_pet(pet):
+    """Canonical flying-pet itemId (0 = no flying pet); ValueError when invalid."""
+    pid = flying_pet.normalize(pet)
+    if not pid:
+        return 0
+    try:
+        flying_pet.ensure_catalog(CLIENT, HERE.parent / "bench")
+    except (OSError, RuntimeError):
+        pass
+    return flying_pet.check(pid, CLIENT)
 
 
 def repeat_of(job):
@@ -312,7 +334,7 @@ def model_of(start, track, kart, data=None, repeat=None, race=None):
     if race is not None and race_of(job) != race_options.normalize(*race):
         raise SystemExit(f"{start} 是 {race_options.label(*race_of(job))} 的任务，不能用于 "
                          f"{race_options.label(*race)} 的训练；请选同模式、同速度的模型。")
-    path = farm.RUNS / name / f"{which}.pt"
+    path = model_store.weight_path(name, f"{which}.pt", job=job, runs_dir=farm.RUNS)
     if not path.is_file():
         raise SystemExit(f"{name} 还没有存下" + ("跑完过整场的模型" if which == "best" else "模型") + "，等它练一会儿再试")
     return name, which, path
@@ -327,10 +349,11 @@ def best_job(map_id, kart=0, data=None, repeat=None, race=None):
     model are not interchangeable even on the same kart and map.
     """
     timed = [(old_rules(job), best_seconds(name), name) for name, job in (hub() if data is None else data)["jobs"].items()
-             if option(job, "--map", "village_R01").lower() == map_id.lower()
+             if option(job, "--train-mode", "single") != "base"
+             and option(job, "--map", "village_R01").lower() == map_id.lower()
              and kart_of(job) == kart and (repeat is None or repeat_of(job) == repeat)
              and (race is None or race_of(job) == race_options.normalize(*race))
-             and (farm.RUNS / name / "best.pt").exists()]
+             and model_store.weight_path(name, "best.pt", job=job, runs_dir=farm.RUNS).exists()]
     timed = [entry for entry in timed if entry[1] is not None]
     if not timed:
         what = "练习车V1" if kart == 0 else f"车型 {kart}"
@@ -344,32 +367,35 @@ def latest_first_job(map_id, kart=0, data=None, repeat=None, race=None):
     """Latest submitted fresh run that ended successfully and saved a best model."""
     data = hub() if data is None else data
     candidates = ((job.get("submitted", 0), name) for name, job in data["jobs"].items()
-                  if option(job, "--map", "village_R01").lower() == map_id.lower()
+                  if option(job, "--train-mode", "single") != "base"
+                  and option(job, "--map", "village_R01").lower() == map_id.lower()
                   and kart_of(job) == kart
                   and (repeat is None or repeat_of(job) == repeat)
                   and (race is None or race_of(job) == race_options.normalize(*race))
                   and not any(arg.split("=", 1)[0] in ("--init", "--resume", "--race") for arg in job["args"])
                   and job["status"] in ("done", "stopped") and job.get("exit") == 0
-                  and (farm.RUNS / name / "best.pt").is_file())
+                  and model_store.weight_path(name, "best.pt", job=job, runs_dir=farm.RUNS).is_file())
     return max(candidates, default=(0, None))[1]
 
 
 def latest_first_checkpoint(map_id, kart=0, data=None, repeat=None, race=None):
     """The latest stage-1 checkpoint, including a currently running training job."""
     data = hub() if data is None else data
-    if any(option(job, "--map", "village_R01").lower() == map_id.lower() and kart_of(job) == kart
+    if any(option(job, "--train-mode", "single") != "base"
+           and option(job, "--map", "village_R01").lower() == map_id.lower() and kart_of(job) == kart
            and (repeat is None or repeat_of(job) == repeat)
            and (race is None or race_of(job) == race_options.normalize(*race)) and option(job, "--init")
            for job in data["jobs"].values()):
         return None  # once stage 2 has been run, this pair is no longer first-step-only
     candidates = ((job.get("submitted", 0), name) for name, job in data["jobs"].items()
-                  if option(job, "--map", "village_R01").lower() == map_id.lower()
+                  if option(job, "--train-mode", "single") != "base"
+                  and option(job, "--map", "village_R01").lower() == map_id.lower()
                   and kart_of(job) == kart
                   and (repeat is None or repeat_of(job) == repeat)
                   and (race is None or race_of(job) == race_options.normalize(*race))
                   and not any(arg.split("=", 1)[0] in ("--init", "--resume", "--race") for arg in job["args"])
                   and job["status"] in ("queued", "running", "done", "stopped")
-                  and (farm.RUNS / name / "last.pt").is_file())
+                  and model_store.weight_path(name, "last.pt", job=job, runs_dir=farm.RUNS).is_file())
     return max(candidates, default=(0, None))[1]
 
 
@@ -477,7 +503,8 @@ def cmd_train(command, key, machine, hours, local, kart=0, borrow_kart=None, fro
             seconds, source = best_job(row["track"], donor, repeat=repeat, race=donor_race)
         note = "，旧规则下的成绩" if old_rules(hub()["jobs"][source]) else ""
         farm.pack([row["track"]])
-        shutil.copyfile(farm.RUNS / source / "best.pt", farm.PACK / f"{source}.pt")
+        shutil.copyfile(model_store.weight_path(source, "best.pt", job=hub()["jobs"].get(source), runs_dir=farm.RUNS),
+                        farm.PACK / f"{source}.pt")
         extra = []
         if borrow_kart is not None:
             # A run that borrowed a start is tagged: recorded in the job and in train.py's config.json.
@@ -502,7 +529,8 @@ def cmd_drill(key, machine, section, hours, local, flying=False, entropy=None, k
     seconds, source = best_job(row["track"], kart, repeat=repeat, race=race)
     note = "，旧规则下的成绩" if old_rules(hub()["jobs"][source]) else ""
     farm.pack([row["track"]])
-    shutil.copyfile(farm.RUNS / source / "best.pt", farm.PACK / f"{source}.pt")
+    shutil.copyfile(model_store.weight_path(source, "best.pt", job=hub()["jobs"].get(source), runs_dir=farm.RUNS),
+                    farm.PACK / f"{source}.pt")
     args = add_race_args(["--map", row["track"], "--hours", f"{hours:g}", "--rules", str(RULES), *size,
                           "--init", f"{source}.pt", "--gauge-reward", "0", "--start-section", str(section)], race)
     if repeat != frequency.DEFAULT_REPEAT:
@@ -704,7 +732,7 @@ def cmd_probe(key, kart=0, repeat=None, race=race_options.DEFAULT):
         raise SystemExit("这张图还没有已结束的第一步存档（需要先停止或跑完第一步，再生成诊断回放）。")
     if repeat is None:
         repeat = repeat_of(hub()["jobs"][source])
-    checkpoint = farm.RUNS / source / "last.pt"
+    checkpoint = model_store.weight_path(source, "last.pt", job=hub()["jobs"].get(source), runs_dir=farm.RUNS)
     GHOSTS.mkdir(exist_ok=True)
     driver = probe_driver(kart, repeat, race)
     with tempfile.TemporaryDirectory(prefix="probe-", dir=GHOSTS) as scratch:
@@ -753,8 +781,9 @@ def cmd_replay(key, kart=0, start=None, repeat=None, race=race_options.DEFAULT):
         source, which, trained = model_of(start, row["track"], kart, data, repeat=repeat, race=race)
         # A replay of "the last race" has to use the weights that evaluation ran
         # with; last.pt has moved on by the time someone clicks it.
-        if which == "last" and (farm.RUNS / source / "eval.pt").is_file():
-            trained = farm.RUNS / source / "eval.pt"
+        eval_snap = model_store.weight_path(source, "eval.pt", job=data["jobs"].get(source), runs_dir=farm.RUNS)
+        if which == "last" and eval_snap.is_file():
+            trained = eval_snap
         if repeat is None:
             repeat = repeat_of(data["jobs"][source])
         seconds = best_seconds(source) if which == "best" else None
@@ -762,7 +791,7 @@ def cmd_replay(key, kart=0, start=None, repeat=None, race=race_options.DEFAULT):
         (seconds, source), which = best_job(row["track"], kart, data, repeat=repeat, race=race), "best"
         if repeat is None:
             repeat = repeat_of(data["jobs"][source])
-        trained = farm.RUNS / source / "best.pt"
+        trained = model_store.weight_path(source, "best.pt", job=data["jobs"].get(source), runs_dir=farm.RUNS)
     GHOSTS.mkdir(exist_ok=True)
     driver = replay_driver(kart, repeat, race)
     model, ghost = GHOSTS / f"{source}-best.tmp.pt", GHOSTS / f"{row['track']}-{driver}-new.tmp"
@@ -959,7 +988,9 @@ def main():
                                       take_option("--speed-version", race_options.DEFAULT_VERSION),
                                       take_option("--speed-tier", race_options.DEFAULT_TIER),
                                       # --kart-build: the kart's garage build; it isolates results like mode and speed.
-                                      checked_build(kart, take_option("--kart-build", "")))
+                                      checked_build(kart, take_option("--kart-build", "")),
+                                      # --flying-pet: category-52 flying pet; isolates results like mode, speed and build.
+                                      checked_pet(take_option("--flying-pet", "0")))
     except ValueError as error:
         raise SystemExit(str(error))
     # --borrow-kart N: explicitly start this kart's step-2 from kart N's fastest model on the same map.

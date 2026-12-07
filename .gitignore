@@ -3,13 +3,25 @@
 **/__pycache__/
 **/*.py[cod]
 **/.venv/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
 **/node_modules/
 **/.vite/
 **/dist/
 **/target/
 **/*.log
 **/*.part
+**/*.tmp
 /server/data/
+
+# Model checkpoints, LoRA adapters, and local training outputs
+/models/
+**/*.pt
+**/*.pth
+**/*.safetensors
+**/*.ckpt
+*.mp4
 
 # Credentials and local configuration
 **/.env

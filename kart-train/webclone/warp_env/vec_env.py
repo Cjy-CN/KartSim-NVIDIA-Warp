@@ -20,6 +20,7 @@ import torch
 import warp as wp
 
 from .asset_cache import WarpTrackAssets, load_or_export_assets
+from .foundation_sensors import FOUNDATION_NATIVE_OBS_DIM, WarpFoundationSensors
 from .kernels_input_frame import launch_frame_begin, launch_frame_end
 from .kernels_obstacles_rail import prepare_obstacle_templates
 from .kernels_rl import (
@@ -303,6 +304,7 @@ class WarpKartVecEnv:
         start_section: int = -1,
         kart: int = 0,
         kart_build: str = "",
+        flying_pet: int = 0,
         finish_aware: bool = True,
         finish_drift_guard: bool = True,
         local_wall_penalty: float = 0.0,
@@ -327,6 +329,7 @@ class WarpKartVecEnv:
         dual_boost: str = "auto",
         min_repress_ticks: int = 0,
         pro_obs: bool = False,
+        foundation_obs: bool = False,
         time_penalty: float = 0.0,
         kinetic_shaping: float = 0.0,
         nitro_shaping: float = 0.0,
@@ -352,9 +355,14 @@ class WarpKartVecEnv:
         self.B = int(num_envs)
         self.n = self.B
         self.total = self.B
-        self.pro_obs = bool(pro_obs)
+        self.foundation_obs = bool(foundation_obs)
+        self.pro_obs = bool(pro_obs or self.foundation_obs)
         self.min_repress_ticks = max(0, int(min_repress_ticks))
-        self.obs_dim = PRO_OBS_DIM_FULL if self.pro_obs else RL_OBS_DIM
+        self.obs_dim = (
+            FOUNDATION_NATIVE_OBS_DIM
+            if self.foundation_obs
+            else (PRO_OBS_DIM_FULL if self.pro_obs else RL_OBS_DIM)
+        )
         self.workers: list[Any] = []  # VecEnv compatibility for train.py race() watchdog
 
         # Load / export authoritative track & vehicle assets
@@ -364,6 +372,7 @@ class WarpKartVecEnv:
                 track_str,
                 kart_item_id=int(kart),
                 kart_build=str(kart_build or ""),
+                flying_pet=int(flying_pet or 0),
                 laps=int(laps),
                 shortcut_walls=bool(shortcut_walls and not self.eval_mode),
                 booster=bool(race_booster),
@@ -420,6 +429,26 @@ class WarpKartVecEnv:
         }
         self.rl = WarpRlState(self.sim, rl_opts)
 
+        # Optional 9464-dim native foundation sensors + 137-dim internal scratch
+        if self.foundation_obs:
+            self.fnd_sensors: WarpFoundationSensors | None = WarpFoundationSensors(
+                self.sim, self.scene, self.route,
+            )
+            self.pro_scratch_t: torch.Tensor | None = torch.zeros(
+                (self.B, PRO_OBS_DIM_FULL), dtype=torch.float32, device=self.torch_device,
+            )
+            self.pro_final_scratch_t: torch.Tensor | None = torch.zeros(
+                (self.B, PRO_OBS_DIM_FULL), dtype=torch.float32, device=self.torch_device,
+            )
+            self.pro_scratch_wp: wp.array | None = wp.from_torch(self.pro_scratch_t, requires_grad=False)
+            self.pro_final_scratch_wp: wp.array | None = wp.from_torch(self.pro_final_scratch_t, requires_grad=False)
+        else:
+            self.fnd_sensors = None
+            self.pro_scratch_t = None
+            self.pro_final_scratch_t = None
+            self.pro_scratch_wp = None
+            self.pro_final_scratch_wp = None
+
         # Persistent zero-copy tensors shared with Warp (created ONCE)
         self.obs_t = torch.zeros((self.B, self.obs_dim), dtype=torch.float32, device=self.torch_device)
         self.final_obs_t = torch.zeros((self.B, self.obs_dim), dtype=torch.float32, device=self.torch_device)
@@ -461,7 +490,15 @@ class WarpKartVecEnv:
         if force_mode is None:
             force_mode = 2 if self.eval_mode else 1
         wp_stream = self._default_wp_stream(stream)
-        launch_rl_auto_reset(self.rl, self.lidar, self.obs_wp, force_mode=int(force_mode), stream=wp_stream)
+        if self.fnd_sensors is not None and self.pro_scratch_wp is not None:
+            launch_rl_auto_reset(
+                self.rl, self.lidar, self.pro_scratch_wp, force_mode=int(force_mode), stream=wp_stream,
+            )
+            self.fnd_sensors.launch_masked_reset_obs(
+                self.rl, self.pro_scratch_wp, self.obs_wp, stream=wp_stream,
+            )
+        else:
+            launch_rl_auto_reset(self.rl, self.lidar, self.obs_wp, force_mode=int(force_mode), stream=wp_stream)
         return self.obs_t
 
     def step_gpu_wp(self, act_5h_wp: wp.array, stream=None) -> None:
@@ -469,7 +506,10 @@ class WarpKartVecEnv:
         using a pre-bound Warp view of `(B, 5)` int64 actions. 100% CUDA-Graph safe.
         """
         wp_stream = self._default_wp_stream(stream)
-        launch_rl_decode(self.rl, act_5h_wp, self.obs_wp, stream=wp_stream)
+        base_obs_wp = self.pro_scratch_wp if self.pro_scratch_wp is not None else self.obs_wp
+        base_final_obs_wp = self.pro_final_scratch_wp if self.pro_final_scratch_wp is not None else self.final_obs_wp
+
+        launch_rl_decode(self.rl, act_5h_wp, base_obs_wp, stream=wp_stream)
         for _ in range(self.repeat):
             launch_frame_begin(self.sim, self.rl.keys_mask, tick_ms=self.tick_ms, stream=wp_stream)
             launch_substeps(self.sim, tick_ms=self.tick_ms, stream=wp_stream)
@@ -477,10 +517,18 @@ class WarpKartVecEnv:
             launch_post_frame(self.rl, run_rl_follow=1, stream=wp_stream)
         launch_rl_decision_end(
             self.rl, self.lidar,
-            self.obs_wp, self.final_obs_wp, self.rew_wp, self.done_wp, self.tail_wp,
+            base_obs_wp, base_final_obs_wp, self.rew_wp, self.done_wp, self.tail_wp,
             stream=wp_stream,
         )
-        launch_rl_auto_reset(self.rl, self.lidar, self.obs_wp, force_mode=0, stream=wp_stream)
+        if self.fnd_sensors is not None:
+            self.fnd_sensors.launch_decision_end(
+                self.rl, base_obs_wp, self.obs_wp, self.final_obs_wp, stream=wp_stream,
+            )
+        launch_rl_auto_reset(self.rl, self.lidar, base_obs_wp, force_mode=0, stream=wp_stream)
+        if self.fnd_sensors is not None:
+            self.fnd_sensors.launch_masked_reset_obs(
+                self.rl, base_obs_wp, self.obs_wp, stream=wp_stream,
+            )
 
     def step_gpu(
         self,
@@ -540,7 +588,7 @@ class WarpKartVecEnv:
 
     def snapshot_state(self) -> dict[str, Any]:
         wp.synchronize()
-        return {
+        snap = {
             "wp": [a.numpy().copy() for a in self._mutable_wp_arrays()],
             "obs": self.obs_t.clone(),
             "final_obs": self.final_obs_t.clone(),
@@ -549,6 +597,10 @@ class WarpKartVecEnv:
             "tail": self.tail_t.clone(),
             "act": self.act_5h_t.clone(),
         }
+        if self.pro_scratch_t is not None and self.pro_final_scratch_t is not None:
+            snap["pro_scratch"] = self.pro_scratch_t.clone()
+            snap["pro_final_scratch"] = self.pro_final_scratch_t.clone()
+        return snap
 
     def restore_state(self, snap: dict[str, Any]) -> None:
         wp.synchronize()
@@ -560,6 +612,10 @@ class WarpKartVecEnv:
         self.done_t.copy_(snap["done"])
         self.tail_t.copy_(snap["tail"])
         self.act_5h_t.copy_(snap["act"])
+        if self.pro_scratch_t is not None and "pro_scratch" in snap:
+            self.pro_scratch_t.copy_(snap["pro_scratch"])
+        if self.pro_final_scratch_t is not None and "pro_final_scratch" in snap:
+            self.pro_final_scratch_t.copy_(snap["pro_final_scratch"])
         wp.synchronize()
 
 

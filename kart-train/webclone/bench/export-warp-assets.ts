@@ -224,6 +224,7 @@ const [
   equalBranchesArg,
   virtualWallsArg,
   dualBoostArg,
+  flyingPetArg,
 ] = process.argv.slice(2);
 
 if (!outPrefix || !trackFile) {
@@ -242,6 +243,7 @@ const shortcutWalls = shortcutWallsArg === "1";
 const equalBranches = equalBranchesArg === "1";
 const virtualWalls = virtualWallsArg || undefined;
 const dualBoost = (dualBoostArg || "auto") as "auto" | "keys" | "assist";
+const flyingPet = Math.max(0, Math.trunc(Number(flyingPetArg ?? 0) || 0));
 
 const railConfig = await loadRailRegistry(trackFile);
 const env = new KartEnv({
@@ -251,6 +253,7 @@ const env = new KartEnv({
   laps,
   kartItemId,
   kartBuild,
+  flyingPet,
   shortcutWalls,
   booster,
   speedGrade,
@@ -786,6 +789,7 @@ const meta = {
   laps,
   kartItemId,
   kartBuild: kartBuild ?? "",
+  flyingPet,
   speedVersion,
   speedGrade,
   booster,

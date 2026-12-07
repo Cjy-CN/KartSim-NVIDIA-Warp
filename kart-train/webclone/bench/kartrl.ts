@@ -6,10 +6,12 @@ import { decodeAction, encodeAction, steerObservation } from "./action-space";
 import { applyFinishDriftDistanceGuard, buildFinishContext, finishContext, FINISH_OBS_DIM } from "./finish-context";
 import { ExceedRewardTracker } from "./exceed-reward";
 import { rayGridFor, type RayGrid } from "./ray-grid";
+import { FOUNDATION_NATIVE_OBS_DIM, FoundationSensorContext } from "./foundation-sensors";
 import { shortestBranchForks, type BranchFork } from "./route-shortcuts";
 import type { KsvReference } from "./ksv-reference";
 import { advanceReverseGuard } from "./reverse-guard";
 export { N_ACTIONS } from "./action-space";
+export { FOUNDATION_NATIVE_OBS_DIM } from "./foundation-sensors";
 
 interface Vec { x: number; y: number; z: number }
 interface Gate { c: Vec; n: Vec }
@@ -261,6 +263,8 @@ export interface RlOptions {
   ksvRouteReward?: number;
   /** Append key states, per-key cooldowns, hidden boost timers, and 7 far-field gates (137 total dims). */
   proObs?: boolean;
+  /** Emit full 9464-dim native multimodal `foundation_obs_v1` packet (2-layer BEV + 84-dim veh_phys + 64-dim dyn + routes + obstacles). */
+  foundationObs?: boolean;
   /** Metres of progress deducted per second of elapsed game time to align return with minimum lap time (0 = off). */
   timePenalty?: number;
   /** Weight of potential-based along-track kinetic energy shaping v^2/(2*25) in metres (0 = off). */
@@ -271,6 +275,16 @@ export interface RlOptions {
   shapingGamma?: number;
   /** Record per-16ms-tick key edges for standard kart-ai-live-trajectory-v1 export. */
   recordTrajectory?: boolean;
+}
+
+const foundationContexts = new WeakMap<object, FoundationSensorContext>();
+function foundationContextFor(shared: KartEnv, info: TrackInfo): FoundationSensorContext {
+  let ctx = foundationContexts.get(info);
+  if (!ctx) {
+    ctx = new FoundationSensorContext(shared, info);
+    foundationContexts.set(info, ctx);
+  }
+  return ctx;
 }
 
 export class RlEnv {
@@ -285,7 +299,9 @@ export class RlEnv {
   private tickCounter = 0;
   private shapingPotential = 0;
   private readonly surface: any;
-  private readonly rays: Pick<RayGrid, "queryBest">;
+  private readonly rays: RayGrid;
+  private readonly foundationCtx: FoundationSensorContext | null = null;
+  private readonly proScratch: Float32Array | null = null;
   private base = 0; private section = 0; private potential = 0; private start = 0;
   private best = 0; private bestStep = 0; private official = false; private wall = false;
   private prev = [0, 0, 0, 0, 0];
@@ -308,10 +324,15 @@ export class RlEnv {
   private readonly down7: Vec = { x: 0, y: -7, z: 0 }; private readonly downFall: Vec = { x: 0, y: -FALL_PROBE_M, z: 0 };
 
   constructor(shared: KartEnv, readonly info: TrackInfo, readonly options: RlOptions) {
-    this.obs = new Float32Array(options.proObs ? PRO_OBS_DIM : FINISH_OBS_DIM);
+    const dim = options.foundationObs ? FOUNDATION_NATIVE_OBS_DIM : (options.proObs ? PRO_OBS_DIM : FINISH_OBS_DIM);
+    this.obs = new Float32Array(dim);
     this.env = new KartEnv({ track: "", param: "", laps: shared.laps, share: shared });
     this.surface = shared.world.surface;
     this.rays = rayGridFor(this.surface);
+    if (options.foundationObs) {
+      this.foundationCtx = foundationContextFor(shared, info);
+      this.proScratch = new Float32Array(PRO_OBS_DIM);
+    }
     for (const fork of info.shortcutForks ?? []) this.shortcutPreferred.set(fork.section, fork.preferred);
   }
 
@@ -460,7 +481,7 @@ export class RlEnv {
   /** Returns [reward, done] with done 0 = running, 1 = terminated, 2 = time-limit truncated. */
   actionFor(action: number): number {
     return this.options.finishDriftGuard !== false && this.options.finishAware === true
-      ? applyFinishDriftDistanceGuard(action, this.obs, true, this.env.v.displaySpeedKmh(), this.env.v.tuning.normalBoosterTime, decodeAction, encodeAction)
+      ? applyFinishDriftDistanceGuard(action, this.proScratch ?? this.obs, true, this.env.v.displaySpeedKmh(), this.env.v.tuning.normalBoosterTime, decodeAction, encodeAction)
       : action;
   }
 
@@ -667,7 +688,8 @@ export class RlEnv {
 
   /** Fills this.obs; returns the floor-probe fraction under the car (Infinity = nothing below). */
   private observe(): number {
-    const o = this.obs, env = this.env, v = env.v, st = v.state, body = v.body, p: Vec = body.position;
+    const useFoundation = !!this.foundationCtx && !!this.proScratch;
+    const o = useFoundation ? this.proScratch! : this.obs, env = this.env, v = env.v, st = v.state, body = v.body, p: Vec = body.position;
     let fx = body.forward.x, fz = body.forward.z, h = Math.hypot(fx, fz) || 1; fx /= h; fz /= h;
     let rx = body.right.x, rz = body.right.z; h = Math.hypot(rx, rz) || 1; rx /= h; rz /= h;
     this.a.x = p.x; this.a.y = p.y + 1; this.a.z = p.z;
@@ -740,7 +762,7 @@ export class RlEnv {
     }
     const [last, metres] = finishContext(this.info.finish!, env.world.getRouteState(v), env.laps);
     o[80] = last; o[81] = metres / 1000;
-    if (this.options.proObs) {
+    if (this.options.proObs || useFoundation) {
       let j = 82;
       const denom = Math.max(1, env.minRepressTicks);
       for (let k = 0; k < KEY_ORDER.length; k++) {
@@ -757,19 +779,39 @@ export class RlEnv {
         ? Math.max(0, Math.min(1, 1 - (Number(v.runtime.stateRemainingMs) || 0) / normalBoostMs)) : 0;
       o[j++] = this.alongTrackSpeedMs() / 80;
       o[j++] = Math.max(-2, Math.min(2, Number(v.runtime.tireEnvelope) || 0));
-      let s = this.section, walked = 0;
-      for (const targetStep of PRO_FAR_GATE_STEPS) {
-        while (walked < targetStep) {
-          s = this.shortcutPreferred.get(s) ?? this.info.next[s]!;
-          walked++;
+      if (!useFoundation) {
+        let s = this.section, walked = 0;
+        for (const targetStep of PRO_FAR_GATE_STEPS) {
+          while (walked < targetStep) {
+            s = this.shortcutPreferred.get(s) ?? this.info.next[s]!;
+            walked++;
+          }
+          const gate = this.info.gateOut[s]!, dx = gate.c.x - p.x, dz = gate.c.z - p.z;
+          o[j++] = Math.max(-4, Math.min(4, (dx * fx + dz * fz) / 250));
+          o[j++] = Math.max(-4, Math.min(4, (dx * rx + dz * rz) / 250));
+          o[j++] = Math.max(-2, Math.min(2, (gate.c.y - p.y) / 50));
+          o[j++] = gate.n.x * fx + gate.n.z * fz;
+          o[j++] = gate.n.x * rx + gate.n.z * rz;
         }
-        const gate = this.info.gateOut[s]!, dx = gate.c.x - p.x, dz = gate.c.z - p.z;
-        o[j++] = Math.max(-4, Math.min(4, (dx * fx + dz * fz) / 250));
-        o[j++] = Math.max(-4, Math.min(4, (dx * rx + dz * rz) / 250));
-        o[j++] = Math.max(-2, Math.min(2, (gate.c.y - p.y) / 50));
-        o[j++] = gate.n.x * fx + gate.n.z * fz;
-        o[j++] = gate.n.x * rx + gate.n.z * rz;
       }
+    }
+    if (useFoundation) {
+      this.foundationCtx!.fillNativeObs(
+        this.obs,
+        env,
+        this.rays,
+        this.section,
+        below,
+        ground,
+        fx,
+        fz,
+        rx,
+        rz,
+        o.subarray(0, 33),
+        o.subarray(82, 102),
+        o.subarray(58, 80),
+        o.subarray(80, 82),
+      );
     }
     return below;
   }

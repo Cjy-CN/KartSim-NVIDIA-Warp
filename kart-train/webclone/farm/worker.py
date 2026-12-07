@@ -28,7 +28,11 @@ from pathlib import Path
 from html.parser import HTMLParser
 from urllib.parse import unquote, urljoin, urlsplit, parse_qs
 
-UPLOADS = ("log.txt", "progress.csv", "config.json", "best.pt", "last.pt", "eval.pt", "farthest.pt")
+UPLOADS = (
+    "log.txt", "progress.csv", "config.json", "cohort_spec.json", "metrics.jsonl", "manifest.json",
+    "best.pt", "last.pt", "eval.pt", "farthest.pt", "best_lora.pt", "last_lora.pt",
+    "best.ksv", "best_fingering.json",
+)
 STOP_GRACE_SECONDS = 45
 WORKER_VERSION = 7
 
@@ -670,20 +674,25 @@ class Training:
         for name in UPLOADS:
             path = run / name
             if not path.exists():
-                continue
+                alt = run / "output" / name
+                if alt.exists():
+                    path = alt
+                else:
+                    continue
             stamp = (path.stat().st_mtime_ns, path.stat().st_size)
             if self.sent.get(name) != stamp:
                 self.call(f"/upload?job={self.job['name']}&file={name}", raw=path.read_bytes())
                 self.sent[name] = stamp
-        for folder, suffix in (("records", ".ksv"), ("records", ".json")):
-            for path in sorted((run / folder).glob(f"*{suffix}")):
-                if path.name.startswith("."):
-                    continue
-                name = f"{folder}/{path.name}"
-                stamp = (path.stat().st_mtime_ns, path.stat().st_size)
-                if self.sent.get(name) != stamp:
-                    self.call(f"/upload?job={self.job['name']}&file={name}", raw=path.read_bytes())
-                    self.sent[name] = stamp
+        for base_dir in (run, run / "output"):
+            for folder, suffix in (("records", ".ksv"), ("records", ".json")):
+                for path in sorted((base_dir / folder).glob(f"*{suffix}")):
+                    if path.name.startswith("."):
+                        continue
+                    name = f"{folder}/{path.name}"
+                    stamp = (path.stat().st_mtime_ns, path.stat().st_size)
+                    if self.sent.get(name) != stamp:
+                        self.call(f"/upload?job={self.job['name']}&file={name}", raw=path.read_bytes())
+                        self.sent[name] = stamp
 
     def collect(self):
         if self.process and self.process.poll() is not None:

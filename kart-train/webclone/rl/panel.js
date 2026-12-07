@@ -61,7 +61,8 @@ async function downloadModel(button) {
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
-    note(true, `已开始下载${which === "best" ? "最快模型" : "最后模型"}：${link.download}`);
+    const whichLabels = { best: "最快模型", last: "最后模型", best_lora: "最快轻量 LoRA", last_lora: "最后轻量 LoRA" };
+    note(true, `已开始下载${whichLabels[which] || "模型"}：${link.download}`);
   } catch (error) {
     note(false, "模型导出失败：" + error.message);
   } finally {
@@ -108,13 +109,15 @@ const jobAtRace = job => {
   return (job.mode || "个人") === race.mode
     && (job.speedVersion || "国服") === race.speedVersion
     && (job.speedTier || "标准") === race.speedTier
-    && (job.build || "") === (race.build || "");  // a built kart's jobs are not the stock kart's
+    && (job.build || "") === (race.build || "")  // a built kart's jobs are not the stock kart's
+    && Number(job.pet || 0) === Number(race.pet || 0);  // flying-pet runs are isolated from no-pet runs
 };
 const taskRaceLabel = () => {
   const race = taskRaceNow();
   return `${race.mode} · ` + (race.speedVersion === "国服"
     ? race.speedTier : `${race.speedVersion} · ${race.speedTier}`)
-    + (race.build ? ` · 改装 ${buildShort(race.build)}` : "");
+    + (race.build ? ` · 改装 ${buildShort(race.build)}` : "")
+    + (race.pet ? ` · 飞宠 ${petShortName(race.pet)}` : "");
 };
 const jobAtSelection = job => jobAtFrequency(job) && jobAtRace(job);
 const replayAtFrequency = replay => (replay.repeat ?? 2) === taskRepeatNow();
@@ -412,7 +415,7 @@ function setTaskLevel(level, remember = false) {
   // 新手 always trains with the default race and rhythm: its page shows no menu that could say otherwise.
   // (The kart's 改装 is part of choosing the kart, so it stays.)
   const taskRace = taskRaceNow();
-  if (novice && S.taskDraft && (taskFrequencyNow() !== TASK_DEFAULTS.freq
+  if (novice && S.taskDraft && (taskFrequencyNow() !== TASK_DEFAULTS.freq || Number(taskRace.pet || 0) > 0
       || [taskRace.mode, taskRace.speedVersion, taskRace.speedTier].join("|") !== [TASK_DEFAULTS.mode, TASK_DEFAULTS.speedVersion, TASK_DEFAULTS.speedTier].join("|"))) {
     S.taskDraft = defaultTaskDraft(S.track, S.kart);
     renderTaskPickers();
@@ -758,6 +761,7 @@ function renderCustom() {
         <span>0.05 到 24。</span></label>
       <label class="field"><b>备注（可不填）</b><input id="customTag" maxlength="16" value="${esc(c.tag)}" placeholder="比如 wsp2">
         <span>会写进任务名，方便以后认出来。只能用字母和数字，字母开头。</span></label>
+      ${typeof backbonesCatalog === "function" ? `<label class="field"><b>单图骨干架构</b><select id="customArchSelect">${backbonesCatalog().map(row => `<option value="${esc(row.id)}"${row.id === (S.singleArch || "mlp_82") ? " selected" : ""}>${esc(row.label)}</option>`).join("")}</select><span>默认 mlp_82；可选 mlp_82_wide / pro_137 等新架构。</span></label>` : ""}
     </div>
     <div class="fields">${d.knobs.filter(k => !POSITION_FLAGS.includes(k.name) && k.name !== "--local-wall-penalty").map(box).join("")}</div>
     <details class="positionPicker" ${c.positionsOpen ? "open" : ""}><summary>高级设置：赛道起点与局部加罚</summary><div id="customPositions"></div></details>
@@ -797,6 +801,7 @@ function customSubmit(button, track, name) {
   const start = c.start ? (customStarts().find(([value]) => value === c.start) || [c.start, c.start])[1] : "从零开始";
   act(button, { action: "custom", track, machine: c.machine, hours: c.hours, kart: S.kart, start: c.start || null, settings,
                 repeat: taskRepeatNow(), ...taskRaceNow(),
+                ...(S.singleArch && S.singleArch !== "mlp_82" ? { arch: S.singleArch } : {}),
                 switches: d.switches.filter(item => c.switches[item.name]).map(item => item.name), tag: c.tag, queue: Boolean(machine && freeSlots(machine) === 0) },
     `在本机开始一个自己配的训练？\n《${name}》 · ${kartName()} · ${taskRaceLabel()} · ${c.hours} 小时 · ${taskFrequencyNow()} Hz\n起点：${start}\n`
       + (rows.length ? `和标准做法的差别：${rows.join("；")}` : "设置和标准做法一样")
@@ -1042,6 +1047,16 @@ function jobCardHTML(j, history = false) {
         <div class="runMetric" title="每分钟模拟圈数"><span>模拟圈数</span><b>${p && paceRace ? `${Math.round(60 * p.speedup / paceRace)} 局/分` : "—"}</b></div>
         <div class="runMetric countdownMetric" title="${countdownTitle}"><span>下一场${freshness ? `<em class="runMetricNote warnText">${freshness}</em>` : ""}</span><b class="runCountdown ${until && until - Date.now() <= 0 ? "due" : ""}" data-countdown="${until ? Math.round(until) : ""}">${until ? countdownText(until - Date.now()) : "—"}</b></div>
       </div>`;
+  const modeBadge = j.trainMode === "base"
+    ? `<span class="modeBadge base" title="底模批量训练">底模 · ${esc(j.arch || "pro_137")}${j.cohortSummary?.totalEntries ? ` · ${j.cohortSummary.totalEntries}组` : ""}</span>`
+    : j.trainMode === "lora"
+      ? `<span class="modeBadge lora" title="基于底模 ${esc(j.baseModel || "")} 的 LoRA 微调">LoRA r=${esc(j.loraRank || 16)} · ${esc(j.baseModel || "底模")}</span>`
+      : (j.arch && j.arch !== "mlp_82" ? `<span class="modeBadge">${esc(j.arch)}</span>` : "");
+  const petSetting = Number(j.pet || 0) > 0
+    ? `<span class="runSetting"><span>飞宠</span><b>${esc(j.petLabel || petShortName(j.pet) || `#${j.pet}`)}</b></span>`
+    : "";
+  const loraExportBtns = (j.hasLoraBest ? `<button class="small" data-act="export-model" data-job="${esc(j.name)}" data-which="best_lora" title="下载轻量 LoRA 适配器权重（best_lora.pt）">导出轻量 LoRA</button>` : "")
+    + (j.hasLoraLast && !j.hasLoraBest ? `<button class="small" data-act="export-model" data-job="${esc(j.name)}" data-which="last_lora" title="下载最后轻量 LoRA 适配器权重（last_lora.pt）">导出轻量 LoRA</button>` : "");
   return `<article class="runCard">
     <div class="runCardHead">
       <div class="runArt">
@@ -1049,11 +1064,11 @@ function jobCardHTML(j, history = false) {
         <span class="runPick runKartPick" title="车型：${esc(j.kartName || `车型 ${j.kart}`)}"><span class="runPickImage"><b class="runArtGlyph" aria-hidden="true">车</b><img src="${kartUrl}" alt="" loading="lazy" draggable="false" onerror="this.style.display='none'"></span><span class="runPickName">${esc(j.kartName || `车型 ${j.kart}`)}</span></span>
       </div>
       <div class="runTitleBlock">
-        <div class="runNameRow"><span class="runCardName" title="${esc(j.name)}">${esc(j.name)}</span><span class="state ${jobStatusTone(j.status)}"${j.error ? ` title="${esc(j.error)}"` : ""}>${esc(j.statusText || (finished ? "完成" : "训练中"))}</span></div>
-        <div class="runRaceSettings" aria-label="比赛设置"><span class="runSetting mode"><span>模式</span><b>${esc(race.mode)}</b></span><span class="runSetting speed"><span>速度</span><b>${esc(race.speed)}</b></span><span class="runSetting"><span>频率</span><b>${esc(race.frequency)}</b></span></div>
+        <div class="runNameRow"><span class="runCardName" title="${esc(j.name)}">${esc(j.name)}</span>${modeBadge}<span class="state ${jobStatusTone(j.status)}"${j.error ? ` title="${esc(j.error)}"` : ""}>${esc(j.statusText || (finished ? "完成" : "训练中"))}</span></div>
+        <div class="runRaceSettings" aria-label="比赛设置"><span class="runSetting mode"><span>模式</span><b>${esc(race.mode)}</b></span><span class="runSetting speed"><span>速度</span><b>${esc(race.speed)}</b></span><span class="runSetting"><span>频率</span><b>${esc(race.frequency)}</b></span>${petSetting}</div>
         <div class="runCardMeta">${meta}</div>
       </div>
-      <div class="runActions">${j.model ? `<button class="small" data-act="export-model" data-job="${esc(j.name)}" data-which="best" title="下载这个任务的最好模型 PT">导出最好 PT</button>` : ""}${j.last ? `<button class="small" data-act="export-model" data-job="${esc(j.name)}" data-which="last" title="下载这个任务的最后模型 PT">导出最后 PT</button>` : ""}${j.model ? `<button class="small" data-act="export-keys" data-job="${esc(j.name)}" title="用最好模型在本机跑一场（几秒），下载逐拍按键和车辆状态的指法 JSON">导出指法</button>` : ""}<button class="small" data-act="analysis-job" data-job="${esc(j.name)}">成绩分析</button><button class="small" data-act="lineage" data-job="${esc(j.name)}">继承链</button>${!history && j.active ? `<button class="small danger" data-act="stop" data-job="${esc(j.name)}" aria-label="停止任务 ${esc(j.name)}">停止</button>` : ""}</div>
+      <div class="runActions">${loraExportBtns}${j.model ? `<button class="small" data-act="export-model" data-job="${esc(j.name)}" data-which="best" title="${j.trainMode === "lora" ? "下载自动合并后的完整最佳模型（best.pt）" : "下载这个任务的最好模型 PT"}">${j.trainMode === "lora" ? "导出合并 PT" : "导出最好 PT"}</button>` : ""}${j.last ? `<button class="small" data-act="export-model" data-job="${esc(j.name)}" data-which="last" title="下载这个任务的最后模型 PT">导出最后 PT</button>` : ""}${j.model ? `<button class="small" data-act="export-keys" data-job="${esc(j.name)}" title="用最好模型在本机跑一场（几秒），下载逐拍按键和车辆状态的指法 JSON">导出指法</button>` : ""}<button class="small" data-act="analysis-job" data-job="${esc(j.name)}">成绩分析</button><button class="small" data-act="lineage" data-job="${esc(j.name)}">继承链</button>${!history && j.active ? `<button class="small danger" data-act="stop" data-job="${esc(j.name)}" aria-label="停止任务 ${esc(j.name)}">停止</button>` : ""}</div>
     </div>
     <div class="runMain">
       <section class="runPerformance" aria-label="成绩表现">
@@ -1082,6 +1097,7 @@ function jobCardHTML(j, history = false) {
         <div class="runDetail wide"><span>起点</span><b>${esc(runOriginText(j))}</b></div>
         ${parentNote ? `<div class="runDetail wide"><span>上一代</span><b>${esc(parentNote)}</b></div>` : ""}
         <div class="runDetail wide"><span>训练参数</span><b>${esc(paramsText)}</b></div>
+        ${j.modelDir ? `<div class="runDetail wide"><span>模型目录</span><b>${esc(j.modelDir)}${j.outputDir ? ` · 产出 ${esc(j.outputDir)}` : ""}</b></div>` : ""}
         <div class="runDetail wide"><span>终点信息</span><b>${esc(finishModeLabel(j.finishMode))}</b></div>
       </div>
     </details>
@@ -1118,7 +1134,9 @@ function historyRowHTML(job) {
     ${!job.active && (job.model || job.last) ? `<button class="small" data-act="continue-open" data-job="${esc(job.name)}" title="选这次的最好成绩或最后的状态当起点，沿用设置或让 AI 教练调整，再练一轮">下一轮训练…</button>` : ""}
     <button class="small" data-act="analysis-job" data-job="${esc(job.name)}">成绩分析</button>
     <button class="small" data-act="lineage" data-job="${esc(job.name)}">继承链</button>
-    ${job.model ? `<button class="small" data-act="export-model" data-job="${esc(job.name)}" data-which="best">导出最好 PT</button>` : ""}
+    ${job.hasLoraBest ? `<button class="small" data-act="export-model" data-job="${esc(job.name)}" data-which="best_lora">导出轻量 LoRA PT</button>` : ""}
+    ${job.hasLoraLast ? `<button class="small" data-act="export-model" data-job="${esc(job.name)}" data-which="last_lora">导出最后 LoRA PT</button>` : ""}
+    ${job.model ? `<button class="small" data-act="export-model" data-job="${esc(job.name)}" data-which="best">${job.trainMode === "lora" ? "导出合并最好 PT" : "导出最好 PT"}</button>` : ""}
     ${job.last ? `<button class="small" data-act="export-model" data-job="${esc(job.name)}" data-which="last">导出最后 PT</button>` : ""}
     ${job.model ? `<button class="small" data-act="export-keys" data-job="${esc(job.name)}" title="用最好模型在本机跑一场（几秒），下载逐拍按键和车辆状态的指法 JSON">导出指法</button>` : ""}
     ${job.evolution ? `<button class="small" data-act="evolution-merge" data-job="${esc(job.name)}">进化赛 ${Number(job.evolution)}</button>` : ""}
@@ -1127,7 +1145,7 @@ function historyRowHTML(job) {
     <div class="historyThumbCell" role="cell"><span class="historyThumb"><b aria-hidden="true">地</b><img src="/img/${encodeURIComponent(job.map)}" alt="" loading="lazy" draggable="false" onerror="this.style.display='none'"></span></div>
     <div class="historyNameCell" role="cell"><span class="historyName" title="${esc(mapName)}">${esc(mapName)}</span><span class="historySub" title="任务名：${esc(job.name)}">${esc(job.name)}</span></div>
     <div class="historyThumbCell" role="cell"><span class="historyThumb kart"><b aria-hidden="true">车</b><img src="/kart-img/${encodeURIComponent(job.kart)}.webp" alt="" loading="lazy" draggable="false" onerror="this.style.display='none'"></span></div>
-    <div class="historyNameCell" role="cell"><span class="historyName" title="${esc(kart)}">${esc(kart)}</span><span class="historySub" title="操作频率 · 模式 · 速度${job.build ? ` · 改装：${esc(job.buildLabel || job.build)}` : ""}">${esc(race.frequency)} · ${esc(race.mode)} · ${esc(race.speed)}${job.build ? ` · 改装 ${esc(buildShort(job.build))}` : ""}</span></div>
+    <div class="historyNameCell" role="cell"><span class="historyName" title="${esc(kart)}">${esc(kart)}</span><span class="historySub" title="操作频率 · 模式 · 速度${job.build ? ` · 改装：${esc(job.buildLabel || job.build)}` : ""}${job.pet ? ` · 飞宠：${esc(job.petLabel || `#${job.pet}`)}` : ""}">${esc(race.frequency)} · ${esc(race.mode)} · ${esc(race.speed)}${job.build ? ` · 改装 ${esc(buildShort(job.build))}` : ""}${job.pet ? ` · 飞宠 ${esc(job.petLabel || `#${job.pet}`)}` : ""}${job.trainMode === "base" ? ` · 底模(${esc(job.arch || "pro_137")})` : job.trainMode === "lora" ? ` · LoRA(${esc(job.baseModel || "底模")})` : ""}</span></div>
     <div class="historyStatus" role="cell"><span class="state ${statusTone}"${job.error ? ` title="${esc(job.error)}"` : ""}>${esc(job.statusText || "完成")}</span></div>
     <div class="num historyTime" role="cell">${raceTime(job.best)}</div>
     <div class="num historyTime" role="cell">${last == null ? "—" : lastSeconds == null ? '<span class="dim">未完赛</span>' : raceTime(lastSeconds)}</div>
@@ -1980,6 +1998,7 @@ function renderOverview() {
   renderGlobalTasks();
   if (isTaskSetupView()) {
     renderTaskPickers();
+    if (typeof renderModeStudio === "function") renderModeStudio();
   }
   if (noviceAvailable()) renderNovice();  // plan progress needs the overview only, not the selected map's detail
   if (typeof renderCoachTool === "function") renderCoachTool();
@@ -2008,6 +2027,7 @@ function renderAll() {
   renderTrain(); renderCustom(); renderKsvTools();
   syncTaskPrimary();
   if (noviceAvailable()) renderNovice();
+  if (typeof renderModeStudio === "function") renderModeStudio();
 }
 
 function selectContext(track, kart) {
@@ -2055,8 +2075,10 @@ async function refresh() {
   const taskSetup = isTaskSetupView();
   const stale = () => selection !== S.selection || request < appliedRefresh;
   try {
-    const raceQuery = new URLSearchParams({ mode: taskRaceNow().mode, speedVersion: taskRaceNow().speedVersion,
-      speedTier: taskRaceNow().speedTier, ...(taskRaceNow().build ? { build: taskRaceNow().build } : {}) });
+    const curRace = taskRaceNow();
+    const raceQuery = new URLSearchParams({ mode: curRace.mode, speedVersion: curRace.speedVersion,
+      speedTier: curRace.speedTier, ...(curRace.build ? { build: curRace.build } : {}),
+      ...(curRace.pet ? { pet: String(curRace.pet) } : {}) });
     let o = await get(taskSetup ? `/api/overview?kart=${kart}&${raceQuery}` : "/api/overview");
     if (stale() || request < appliedOverview) return;
     if (taskSetup && (!S.staticCatalog || S.staticCatalog.version !== o.staticVersion)) {
@@ -2135,6 +2157,7 @@ async function refresh() {
 }
 
 document.addEventListener("click", event => {
+  if (typeof handleModeClick === "function" && handleModeClick(event)) return;
   const viewTab = event.target.closest("[data-view][role=tab]");
   if (viewTab) { setView(viewTab.dataset.view); return; }
   const taskLevel = event.target.closest("button[data-task-level]");
@@ -2188,7 +2211,8 @@ document.addEventListener("click", event => {
       "driver-update-all": () => updateDriver(),
       "worker-environment": () => act(target, { action: "worker-environment", machine: data.name }),
       start: () => act(target, { action: "start", track, machine: S.machine, hours: S.hours.start, kart: S.kart,
-                                 repeat: taskRepeatNow(), ...taskRaceNow() },
+                                 repeat: taskRepeatNow(), ...taskRaceNow(),
+                                 ...(S.singleArch && S.singleArch !== "mlp_82" ? { arch: S.singleArch } : {}) },
         (S.d && S.d.jobs.some(job => jobAtSelection(job) && job.model && job.best != null) ? `${name}（这辆车）已经有成绩了，再做第一步会从零重来，一般直接用第二步就行。\n确定还要` : "") + `在本机开始《${name}》用车 ${kartName()} 的第一步训练（${S.hours.start} 小时，${taskRaceLabel()}，${taskFrequencyNow()} Hz）？`),
        next: () => act(target, { action: "next", track, machine: S.machine, hours: S.hours.next, kart: S.kart,
                                   borrow: S.borrow, fromFirst: S.fromFirst ? S.d.latestFirst.name : null, repeat: taskRepeatNow(), ...taskRaceNow() },
@@ -2326,6 +2350,7 @@ document.addEventListener("click", event => {
   }
 });
 document.addEventListener("input", event => {
+  if (typeof handleModeInput === "function" && handleModeInput(event)) return;
   if (event.target.id === "kartPickerSearch") { S.kartPickerPage = 0; renderKartPicker(); }
   else if (event.target.id === "mapPickerSearch") { S.mapPickerPage = 0; renderMapPicker(); }
   else if (event.target.dataset.hours) { S.hours[event.target.dataset.hours] = Math.min(Math.max(parseFloat(event.target.value) || 1, 0.1), 24); syncTaskPrimary(); }
@@ -2350,10 +2375,12 @@ document.addEventListener("keydown", event => {
   if (event.key === "Escape") for (const menu of document.querySelectorAll(".jobMore[open]")) menu.open = false;
 });
 document.addEventListener("change", event => {
+  if (typeof handleModeChange === "function" && handleModeChange(event)) return;
   if (["mapPickerItem", "mapPickerSpeed"].includes(event.target.id)) { S.mapPickerPage = 0; renderMapPicker(); }
   else if (event.target.dataset?.build) { const field = event.target.dataset.build, value = event.target.value; event.target.blur(); changeKartBuild(field, value); }
   else if (event.target.id === "bestKsvJob") { S.transferJob = event.target.value; event.target.blur(); renderKsvTools(); }
   else if (event.target.id === "taskFreqSelect") { setTaskFrequency(event.target.value); event.target.blur(); refreshTrainingLists(); }
+  else if (event.target.id === "taskPetSelect") { setTaskPet(event.target.value); event.target.blur(); refreshTrainingLists(); }
   else if (event.target.id === "taskModeSelect" || event.target.id === "taskSpeedSelect") {
     const race = taskRaceNow();
     const mode = event.target.id === "taskModeSelect" ? event.target.value : race.mode;
@@ -2363,6 +2390,7 @@ document.addEventListener("change", event => {
     refreshTrainingLists();
   }
   else if (event.target.id === "importModelFile") { importModel(event.target.files[0]); }
+  else if (event.target.id === "importBaseModelFile") { if (typeof importBaseModel === "function") importBaseModel(event.target.files[0]); }
   else if (event.target.id === "importTrajectoryFile") { renderKsvFile(); checkFingering(); }
   else if (event.target.id === "replaySelect") { S.replay = event.target.value; event.target.blur(); loadTraces(); }
   else if (event.target.id === "borrowSelect") {
@@ -2429,6 +2457,7 @@ bindPickerPageNavigation("map", "#mapPickerList");
 bindPickerPageNavigation("kart", "#kartPickerList");
 setView(S.view);
 setTaskLevel(S.taskLevel);
+if (typeof setTrainMode === "function") setTrainMode(S.trainMode);
 if (noviceAvailable()) initNoviceHelp();
 renderHeroLoading();
 function startCountdownTicker() {

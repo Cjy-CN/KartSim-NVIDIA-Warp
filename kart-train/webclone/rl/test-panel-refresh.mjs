@@ -657,8 +657,8 @@ assert.ok(mapCardAt >= 0 && mapCardAt < kartCardAt, 'the map and kart cards lead
 assert.ok(taskSetupMarkup.indexOf('id="taskMapPreview"') < taskSetupMarkup.indexOf('id="taskMapName"'), 'map artwork precedes its caption');
 assert.ok(taskSetupMarkup.indexOf('id="taskKartPreview"') < taskSetupMarkup.indexOf('id="taskKartName"'), 'kart artwork precedes its caption');
 assert.match(taskSetupMarkup, /class="taskConfigGrid"/, 'the settings share one compact menu group');
-assert.equal((taskSetupMarkup.match(/<select[^>]*disabled/g) || []).length, 1, 'only the reserved option stays disabled');
-assert.equal((taskSetupMarkup.match(/aria-label="(?:模式|速度版本|操作频率|预留选项)"/g) || []).length, 4, 'each setting menu is labelled');
+assert.equal((taskSetupMarkup.match(/<select[^>]*disabled/g) || []).length, 0, 'all four setting menus including flying pet are live');
+assert.equal((taskSetupMarkup.match(/aria-label="(?:模式|速度版本|操作频率|飞宠)"/g) || []).length, 4, 'each setting menu is labelled');
 assert.match(taskSetupMarkup, /id="taskModeSelect"[^>]*aria-label="模式"/, 'mode is selectable');
 assert.match(taskSetupMarkup, /id="taskSpeedSelect"[^>]*aria-label="速度版本"/, 'speed version is selectable');
 assert.match(taskSetupMarkup, /class="taskConfigLabel">速度版本<button[^>]*data-act="speed-help-open"/, 'the speed label carries a help button');
@@ -667,7 +667,8 @@ assert.doesNotMatch(taskSetupMarkup, /id="taskSpeedSelect"[^>]*disabled/, 'speed
 assert.match(taskSetupMarkup, /id="taskFreqSelect"[^>]*aria-label="操作频率"/, 'frequency is a live setting');
 assert.doesNotMatch(taskSetupMarkup, /id="taskFreqSelect"[^>]*disabled/, 'frequency can be changed');
 assert.doesNotMatch(taskSetupMarkup, /taskFreqMeta|taskConfigMeta/, 'frequency has no extra row that changes the config-card height');
-assert.match(taskSetupMarkup, /id="taskReserveValue" value="pending">待定</, 'the reserve choice remains unavailable');
+assert.match(taskSetupMarkup, /id="taskPetSelect"[^>]*aria-label="飞宠"/, 'flying pet is a live setting');
+assert.match(taskSetupMarkup, /id="taskPetValue" value="0">无飞宠（默认）</, 'flying pet defaults to no pet (0)');
 assert.match(panelSource, /newTaskPage[\s\S]*选好地图和车型后，直接在这里开始训练/, 'the inline page introduces the task form');
 assert.match(panelSource, /模式、速度和操作频率都已参与派单与成绩隔离/, 'the note says race settings and frequency affect dispatch');
 assert.match(panelSource, /\.taskSetupTop \{[^}]*grid-template-columns: minmax\(0, 560px\) minmax\(330px, 1fr\)/, 'map/kart cards and locked settings share the top row');
@@ -1479,3 +1480,91 @@ assert.doesNotMatch(coachForm, /sk-typed-by-the-user/);
 noviceClick({ act: 'coach-close' });
 assert.equal(element('coachDialog').open, false);
 console.log('PASS the AI coach is set up in one dialog, leads novice plans, and advises the next round');
+
+// ---- 3-Mode Training (Single / Base / LoRA), 126 Flying Pets, models/ Storage Hints & CLI ----
+assert.ok(documentSource.indexOf('<script src="/panel-task-setup.js"></script>') < documentSource.indexOf('<script src="/panel-modes.js"></script>')
+  && documentSource.indexOf('<script src="/panel-modes.js"></script>') < documentSource.indexOf('<script src="/panel-novice.js"></script>'),
+  'panel-modes.js loads right after panel-task-setup.js and before panel-novice.js');
+run(`S.staticCatalog = {
+  ...S.staticCatalog,
+  flyingPets: [
+    { id: 0, name: '无飞宠（默认）', summary: '不佩戴飞宠' },
+    { id: 1, name: '卡啾', summary: '竞速起步加速 +800' },
+    { id: 32, name: '飞龙', summary: '前进加速 +20 · 弯道加速 +0.02' },
+  ],
+  backbones: DEFAULT_BACKBONES,
+  buildPresets: DEFAULT_BUILD_PRESETS,
+};
+S.o = {
+  ...S.o,
+  machines: [${noviceMachine}],
+  baseModels: [{ name: 'pro_v1', kind: 'base', arch: 'pro_137', modelDir: 'models/pro_v1', outputDir: 'models/pro_v1/output', lorasCount: 1, cohortSummary: { totalEntries: 12 } }],
+};
+S.track = 'village_R01'; S.kart = 0; S.taskDraft = defaultTaskDraft('village_R01', 0);`);
+
+// Default pet === 0 omits `pet` from taskRaceNow(); choosing a flying pet includes it and updates CLI.
+assert.equal(run("taskRaceNow().pet"), undefined, 'no flying pet omits pet field from race object');
+run("setTaskPet(32)");
+assert.equal(run("taskRaceNow().pet"), 32, 'selecting a flying pet attaches pet id to race object');
+assert.match(run("taskRaceLabel()"), /飞宠 飞龙/, 'race summary displays flying pet name');
+assert.match(run("buildCliCommand('single')"), /python kart_train\.py single --track village_R01 --kart 0 --pet 32/, 'single CLI command includes selected flying pet');
+run("setTaskLevel('novice')");
+assert.equal(run("taskRaceNow().pet"), undefined, 'entering novice resets flying pet back to default 0');
+run("setTaskLevel('simple')");
+
+// Switching to Base mode shows Base studio, updates storage hint to models/<base>/output, and builds base CLI.
+assert.match(documentSource, /id="modeStrategyBar"[\s\S]*单图专训 vs 底模训练 vs LoRA 微调怎么选/, 'top strategy bar explains all three training modes');
+run("setTrainMode('base')");
+assert.equal(document.body.dataset.trainMode, 'base');
+assert.equal(element('baseModePanel').hidden, false, 'base mode panel is shown');
+assert.equal(element('loraModePanel').hidden, true, 'lora mode panel is hidden in base mode');
+assert.match(element('baseModePanel').innerHTML, /底模选型与矩阵配比策略[\s\S]*foundation_base/, 'base studio renders backbone and cohort pairing strategy guide');
+assert.match(element('modelStorageHint').innerHTML, /models\/base-pro_137-1m-1k\/[\s\S]*models\/base-pro_137-1m-1k\/output\//, 'storage hint shows models/<base>/ and output/');
+run("S.baseDraft.name = 'speed_base_v1'; S.baseDraft.tracks = ['village_R01', 'forest_I02']; S.baseDraft.flyingPets = [0, 32]; renderModeStudio();");
+assert.match(element('modelStorageHint').innerHTML, /models\/speed_base_v1\/[\s\S]*models\/speed_base_v1\/output\//);
+assert.match(run("buildCliCommand('base')"), /python kart_train\.py base --name speed_base_v1 --arch pro_137 --tracks village_R01,forest_I02 --karts 0 --build-presets stock --pets 0,32/);
+
+// Base submit dispatches train-base payload cleanly.
+coachCalls.length = 0;
+coachReplies = { '/api/do': { ok: true, text: '已派发底模训练任务 speed_base_v1' } };
+context.confirm = () => true;
+const baseSubmitBtn = { dataset: { act: 'base-submit' }, disabled: false, textContent: '开始底模训练', closest(s) { return s === 'button[data-act]' ? baseSubmitBtn : null; } };
+handlers.document.click({ target: baseSubmitBtn, stopPropagation() {} });
+await flush();
+assert.equal(coachCalls[0][0], '/api/do');
+assert.equal(coachCalls[0][1].action, 'train-base');
+assert.equal(coachCalls[0][1].arch, 'pro_137');
+assert.deepEqual(coachCalls[0][1].flyingPets, [0, 32]);
+
+// Switching to LoRA mode shows nested models/<base>/loras/<lora>/output/ hint and dispatches train-lora.
+run("setTrainMode('lora')");
+assert.equal(document.body.dataset.trainMode, 'lora');
+assert.equal(element('loraModePanel').hidden, false, 'lora mode panel is shown');
+assert.equal(element('baseModePanel').hidden, true, 'base mode panel is hidden in lora mode');
+assert.match(element('loraModePanel').innerHTML, /LoRA 微调选型策略[\s\S]*foundation_track[\s\S]*foundation_full_adapt/, 'lora studio renders scope decision table and hyperparameter tips');
+run("S.loraDraft.baseModel = 'pro_v1'; S.loraDraft.name = 'r01_dragon'; S.loraDraft.pet = 32; S.loraDraft.loraRank = 16; renderModeStudio();");
+assert.match(element('modelStorageHint').innerHTML, /models\/pro_v1\/loras\/r01_dragon\/[\s\S]*models\/pro_v1\/loras\/r01_dragon\/output\//, 'LoRA storage hint nests under models/<base>/loras/<lora>/output/');
+assert.match(run("buildCliCommand('lora')"), /python kart_train\.py lora --base pro_v1 --name r01_dragon --track village_R01 --kart 0 --pet 32 --rank 16/);
+coachCalls.length = 0;
+const loraSubmitBtn = { dataset: { act: 'lora-submit' }, disabled: false, textContent: '开始 LoRA 微调', closest(s) { return s === 'button[data-act]' ? loraSubmitBtn : null; } };
+handlers.document.click({ target: loraSubmitBtn, stopPropagation() {} });
+await flush();
+assert.equal(coachCalls[0][1].action, 'train-lora');
+assert.equal(coachCalls[0][1].baseModel, 'pro_v1');
+assert.equal(coachCalls[0][1].pet, 32);
+assert.equal(coachCalls[0][1].loraRank, 16);
+
+// LoRA job card renders both lightweight LoRA export (best_lora) and merged full export (best).
+const loraCard = run(`jobCardHTML({
+  name: 'r01_dragon', map: 'village_R01', mapName: '城镇 高速公路', kart: 0, kartName: '练习车',
+  status: 'done', statusText: '完成', active: false, hours: 1.5, planned: 1.5, best: 101.2,
+  model: true, last: true, hasLoraBest: true, hasLoraLast: true,
+  trainMode: 'lora', arch: 'pro_137', baseModel: 'pro_v1', loraRank: 16, pet: 32, petLabel: '飞龙',
+  modelDir: 'models/pro_v1/loras/r01_dragon', outputDir: 'models/pro_v1/loras/r01_dragon/output',
+}, true)`);
+assert.match(loraCard, /data-act="export-model" data-job="r01_dragon" data-which="best_lora"/, 'LoRA card offers lightweight LoRA export');
+assert.match(loraCard, /data-act="export-model" data-job="r01_dragon" data-which="best"[^>]*>导出合并 PT</, 'LoRA card offers merged full PT export');
+assert.match(loraCard, /LoRA r=16 · pro_v1/, 'LoRA card displays base model badge');
+assert.match(loraCard, /models\/pro_v1\/loras\/r01_dragon/, 'LoRA card details show nested storage directory');
+run("setTrainMode('single')");
+console.log('PASS 3-mode training studios, 126 flying pets, nested models/ storage hints, CLI builder, and LoRA dual export');

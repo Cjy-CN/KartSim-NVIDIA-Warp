@@ -2,6 +2,7 @@
 import json
 import re
 
+import model_store
 import newmap
 
 
@@ -55,7 +56,8 @@ def argument_config(args):
 
 def recorded_config(name, job, runs):
     try:
-        saved = json.loads((runs / name / "config.json").read_text("utf-8"))
+        cfg_path = model_store.output_path(name, "config.json", job=job, runs_dir=runs)
+        saved = json.loads(cfg_path.read_text("utf-8"))
         if not isinstance(saved, dict):
             raise ValueError("not an object")
         return saved, "config", None

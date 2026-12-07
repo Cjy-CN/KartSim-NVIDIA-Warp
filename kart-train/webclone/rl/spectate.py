@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 import config
+import model_store
 import newmap
 import race_options
 import virtual_walls
@@ -147,7 +148,7 @@ def inspect_bytes(name: str, data: bytes) -> dict:
 def evolution_files(job: str) -> list[Path]:
     if not isinstance(job, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", job):
         raise ValueError("训练任务名无效。")
-    folder = config.FARM_RUNS / job / "records"
+    folder = model_store.records_dir(job, runs_dir=config.FARM_RUNS)
     return sorted(path for path in folder.glob("*.ksv") if not path.name.startswith(".")) if folder.is_dir() else []
 
 

@@ -27,7 +27,24 @@ def decode_action(action):
 
 
 def checkpoint_heads(checkpoint):
-    rows = checkpoint["policy"]["actor.4.bias"].shape[0]
+    policy = checkpoint["policy"]
+    if "actor.action_head.bias" in policy:
+        rows = policy["actor.action_head.bias"].shape[0]
+    elif "actor.action_head.base.bias" in policy:
+        rows = policy["actor.action_head.base.bias"].shape[0]
+    elif "actor_head.bias" in policy:
+        rows = policy["actor_head.bias"].shape[0]
+    else:
+        actor_biases = []
+        for key in policy:
+            if key.startswith("actor.") and key.endswith(".bias"):
+                parts = key.split(".")
+                if len(parts) == 3 and parts[1].isdigit():
+                    actor_biases.append((int(parts[1]), key))
+        if actor_biases:
+            rows = policy[max(actor_biases)[1]].shape[0]
+        else:
+            rows = policy["actor.4.bias"].shape[0]
     heads = list(checkpoint.get("heads") or [rows - sum(HEADS[1:]), *HEADS[1:]])
     if heads not in (LEGACY_HEADS, HEADS) or sum(heads) != rows:
         raise ValueError(f"unsupported policy action heads {heads} ({rows} outputs)")

@@ -33,6 +33,9 @@ const S = { o: null, staticCatalog: null, staticTrack: null, d: null, environmen
              ai: null, own: null, traceKey: "", cursor: null, notes: [], told: new Set(), jobStatus: null, colors: {},
              hidden: new Set(), view: localStorage.getItem("panel.view") || "new", pickerReturn: null, pickerReturnScroll: 0, pickerReturnFocus: null,
              // 新手 (one click, both steps in a row) is where a first visit lands; the choice is remembered.
+             trainMode: rememberedChoice("panel.trainMode", ["single", "base", "lora"], "single"),
+             singleArch: localStorage.getItem("panel.singleArch") || "mlp_82",
+             baseDraft: null, loraDraft: null, cohortPreview: null, cohortPreviewKey: "", cohortPreviewBusy: false, batchPicker: null,
              taskLevel: rememberedChoice("panel.level", ["novice", "simple", "advanced"], "novice"),
              novicePreset: localStorage.getItem("panel.novicePreset"),
              mapPickerDraft: null, kartPickerDraft: null, mapPickerCategory: "全部赛道", kartPickerCategory: "全部车型",

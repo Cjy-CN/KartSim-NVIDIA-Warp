@@ -29,8 +29,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent), str(HERE.parent / "rl")]
 import config
+import flying_pet
 import frequency
 import kart_build
+import model_store
 import race_options
 from action_space import encode_actions  # noqa: E402
 
@@ -42,6 +44,7 @@ PORT = config.LIVE_PORT
 DRIVER_VERSION = 8
 # copied next to the game client and bundled there, like the training environment (train.prepare)
 SOURCES = ["action-space.ts", "finish-context.ts", "route-shortcuts.ts", "stationary-roads.ts", "rail-config.ts",
+           "foundation-sensors.ts", "ray-grid.ts",
            "live-policy.ts", "live-observe.ts", "live-driver.ts", "live-ref.ts", "obstacle-scene.ts",
            "virtual-walls.mjs"]
 PAGE_SOURCES = ["live-clock.ts", "live-hook.ts", "live-appearance.ts", "live-policy.ts", "live-observe.ts", "live-driver.ts", "live-trajectory.ts",
@@ -51,6 +54,7 @@ PAGE_SOURCES = ["live-clock.ts", "live-hook.ts", "live-appearance.ts", "live-pol
 def source_file(name):
     return (config.BENCH if name in ("action-space.ts", "finish-context.ts", "route-shortcuts.ts",
                                      "stationary-roads.ts", "rail-config.ts", "obstacle-scene.ts",
+                                     "foundation-sensors.ts", "ray-grid.ts",
                                      "virtual-walls.mjs") else HERE) / name
 
 
@@ -105,11 +109,13 @@ PROFILE_DIGESTS = {}
 
 def training_finish_drift_guard(run_dir):
     """Read the training switch; missing config means a legacy run."""
-    try:
-        config = json.loads((run_dir / "config.json").read_text("utf-8"))
-    except (OSError, ValueError):
-        return False
-    return config.get("finish_drift_guard") is True
+    for candidate in (Path(run_dir) / "config.json", Path(run_dir) / "output" / "config.json"):
+        try:
+            cfg = json.loads(candidate.read_text("utf-8"))
+            return cfg.get("finish_drift_guard") is True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 class DriverBuildBusy(SystemExit):
@@ -172,13 +178,15 @@ def _cmd_driver(key, kart=0, repeat=frequency.DEFAULT_REPEAT, race=race_options.
     DRIVERS.mkdir(exist_ok=True)
     ident = driver_id(track_id, kart, repeat, race)
     model, draft, prefix = DRIVERS / f"{ident}.tmp.pt", DRIVERS / f"{ident}.tmp.json", DRIVERS / ident
-    shutil.copyfile(newmap.farm.RUNS / source / "best.pt", model)  # a copy: training may replace the file meanwhile
+    source_job = newmap.hub()["jobs"].get(source)
+    shutil.copyfile(model_store.weight_path(source, "best.pt", job=source_job, runs_dir=newmap.farm.RUNS), model)  # a copy: training may replace the file meanwhile
     try:
         metadata = {"kart": kart, "kartName": kart_name(kart), "repeat": repeat,
                     **race_options.fields(race),
                     "speed": race_options.speed(*race), "booster": race_options.booster(race[0]),
                     "profileDigest": driver_profile_digest(kart),
-                    "finishDriftGuard": training_finish_drift_guard(newmap.farm.RUNS / source),
+                    "finishDriftGuard": training_finish_drift_guard(
+                        model_store.output_dir(source, job=source_job, runs_dir=newmap.farm.RUNS)),
                     "builderDigest": driver_builder_digest()}
         if race_options.build_of(race):
             # A driver of a built kart only takes over a kart with the same build in the game's garage.
@@ -235,7 +243,7 @@ def driver_builder_digest():
                  config.BENCH / "kartenv.ts", config.BENCH / "kart-build.ts", config.BENCH / "kartrl.ts",
                  config.BENCH / "route-shortcuts.ts",
                  config.BENCH / "stationary-roads.ts", config.BENCH / "rail-config.ts",
-                 config.BENCH / "obstacle-scene.ts", config.BENCH / "ray-grid.ts",
+                 config.BENCH / "obstacle-scene.ts", config.BENCH / "ray-grid.ts", config.BENCH / "foundation-sensors.ts",
                  config.BENCH / "virtual-walls.mjs"]:
         digest.update(path.read_bytes())
     return digest.hexdigest()
@@ -249,6 +257,8 @@ def driver_inventory(data=None):
     best = {}
     result = []
     for job in data["jobs"].values():
+        if newmap.option(job, "--train-mode", "single") == "base":
+            continue
         track, kart = newmap.option(job, "--map", "village_R01").lower(), newmap.kart_of(job)
         if newmap.virtual_walls.is_virtual(track):
             continue

@@ -41,6 +41,7 @@ for (const entry of lineup) {
   if (JSON.stringify(raceOf(model)) !== JSON.stringify(raceSettings)) throw Error(`选手 ${entry.name} 的模式或速度不一致`);
   // Every racer drives the one kart the track is loaded with, so a field of mixed garage builds cannot be raced.
   if ((model.build ?? "") !== (file.build ?? "")) throw Error(`选手 ${entry.name} 的车辆改装不一致`);
+  if (Number(model.pet ?? 0) !== Number(file.pet ?? 0)) throw Error(`选手 ${entry.name} 的飞宠配置不一致`);
   if (model.tickMs !== 16 || !Number.isInteger(model.repeat) || model.repeat < 1 || model.obsDim !== 82 ||
     !Number.isInteger(file.laps) || file.laps < 1 || !Number.isFinite(seconds) || seconds <= 0 || seconds > 300 ||
     ![collisionArg, draftArg, catchupArg].every(arg => ["0", "1"].includes(arg))) throw Error("Invalid driver timing, observation format, laps or probe limits");
@@ -50,7 +51,7 @@ for (const entry of lineup) {
 // The race that is written out as a 指法 file is driven under the rule of the game's AI 榜: the automatic dual
 // booster is off and the environment taps the booster key for it, so the taps are in the file (KartEnv "assist").
 const shared = new KartEnv({ track, trackId: baseTrackId, param: "", laps: file.laps, kartItemId: file.kart ?? 0,
-  kartBuild: file.build || undefined, speedGrade: raceSettings.speed, version: raceSettings.version, booster: raceSettings.booster,
+  kartBuild: file.build || undefined, flyingPet: Number(file.pet ?? 0), speedGrade: raceSettings.speed, version: raceSettings.version, booster: raceSettings.booster,
   railConfig, virtualWalls: virtualWallsArg || undefined, dualBoost: trajectoryArg ? "assist" : "auto" });
 
 type DraftView = { presentationVisible: boolean; windowActive: boolean; chargeStart?: number;
@@ -128,6 +129,7 @@ function recordTrajectory(solo: FaithfulSolo) {
     if (trackId !== baseTrackId) notes.push(`在带空气墙的训练图 ${trackId} 上跑出：游戏里没有这些墙，这一场要是蹭到过空气墙，换到游戏里走线会不同`);
     // The garage build (改装) the model was trained with travels as race.build. The game's AI 榜 drives stock karts only.
     if (file.build) notes.push(`用改装后的车辆跑出（改装码 ${file.build}）：游戏的 AI 榜只用原厂车，上榜后走线和成绩会不同`);
+    if (Number(file.pet ?? 0) > 0) notes.push(`佩戴飞宠 #${Number(file.pet)} 跑出：游戏的 AI 榜未佩戴飞宠时走线和成绩会不同`);
     // Trained with the automatic dual booster, exported under the AI 榜's rule: the taps that arm it are key events.
     notes.push(`按游戏 AI 榜的规则（关闭自动双喷）跑出：双喷由指法里的氮气键点按触发，其中 ${env.taps} 次是导出时替模型补上的`);
     const tuning = Object.fromEntries(Object.entries(env.v.tuning)
@@ -143,7 +145,7 @@ function recordTrajectory(solo: FaithfulSolo) {
         autoChargeLowSpeed: profile.visual.autoChargeLowSpeed, transformTime: profile.visual.transformTime,
         isTransformAutoCharge: profile.visual.isTransformAutoCharge } } },
       race: { trackId: baseTrackId, ...(trackId !== baseTrackId ? { trainingMap: trackId } : {}), trackName: file.name || trackId, kart: { itemId: file.kart ?? 0, name: file.kartName || `车型 ${file.kart ?? 0}` },
-        flyingPet: { equipped: false, itemId: null }, laps: file.laps, tickMs, repeat,
+        flyingPet: Number(file.pet ?? 0) > 0 ? { equipped: true, itemId: Number(file.pet) } : { equipped: false, itemId: null }, laps: file.laps, tickMs, repeat,
         mode: file.mode ?? "个人", speedVersion: file.speedVersion ?? "国服", speedTier: file.speedTier ?? "标准",
         ...(file.build ? { build: file.build } : {}),
         speed: raceSettings.speed, booster: raceSettings.booster ? 1 : 0, dualBoostAuto: false, dualBoostTaps: env.taps,

@@ -37,7 +37,9 @@ for _cand in (HERE, HERE.parent):
         sys.path.insert(0, str(_cand))
 
 import fingering
+import flying_pet
 import kart_build
+import model_store
 import race_options
 import train as base
 import virtual_walls
@@ -283,14 +285,17 @@ def main() -> None:
     ap.add_argument("--speed-version", choices=tuple(race_options.SPEEDS), default=race_options.DEFAULT_VERSION)
     ap.add_argument("--speed-tier", default=race_options.DEFAULT_TIER)
     ap.add_argument("--kart-build", default="")
+    ap.add_argument("--flying-pet", type=int, default=0)
+    ap.add_argument("--models-dir", default="")
     args = ap.parse_args()
 
     if torch.cuda.is_available():
         torch.set_float32_matmul_precision("high")
         torch.backends.cudnn.benchmark = True
 
-    race_setting = race_options.normalize(args.mode, args.speed_version, args.speed_tier, args.kart_build)
+    race_setting = race_options.normalize(args.mode, args.speed_version, args.speed_tier, args.kart_build, args.flying_pet)
     args.kart_build = race_options.build_of(race_setting)
+    args.flying_pet = race_options.pet_of(race_setting)
     device = base.choose_device(args.device, racing=args.race)
     if isinstance(device, tuple):
         device = device[0]
@@ -303,7 +308,15 @@ def main() -> None:
     )
     use_warp = (resolved_backend == "warp")
 
-    out = HERE / "runs" / args.name
+    if base.PACKED:
+        weight_dir = HERE / "runs" / args.name
+        out = weight_dir
+    else:
+        weight_dir = model_store.resolve_model_dir(args.name, {"train_mode": "single", "arch": "pro_137"},
+                                                   models_dir=args.models_dir or None, create=True)
+        out = model_store.output_dir(args.name, {"train_mode": "single", "arch": "pro_137"},
+                                     models_dir=args.models_dir or None, create=True)
+    weight_dir.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
     track, about = base.prepare(args.map)
     virtual_wall_file = virtual_walls.wall_file(args.map)
@@ -366,9 +379,9 @@ def main() -> None:
 
     ckpt_path = None
     if args.race:
-        ckpt_path = Path(args.init) if args.init else (out / "best.pt")
+        ckpt_path = Path(args.init) if args.init else (weight_dir / "best.pt")
     elif args.resume:
-        cand = out / "last.pt" if (args.resume_last or not (out / "best.pt").is_file()) else (out / "best.pt")
+        cand = weight_dir / "last.pt" if (args.resume_last or not (weight_dir / "best.pt").is_file()) else (weight_dir / "best.pt")
         if cand.is_file():
             ckpt_path = cand
     elif args.init:
@@ -437,6 +450,7 @@ def main() -> None:
             start_section=-1,
             kart=args.kart,
             kart_build=args.kart_build,
+            flying_pet=args.flying_pet,
             finish_aware=True,
             finish_drift_guard=False,
             wall_speed_penalty=args.wall_speed_penalty,
@@ -484,7 +498,8 @@ def main() -> None:
     )
 
     def save_ckpt(path: Path) -> None:
-        tmp = path.with_suffix(".tmp")
+        target = weight_dir / path.name if path.parent == out and path.suffix == ".pt" else path
+        tmp = target.with_suffix(".tmp")
         torch.save(
             {
                 "policy": base.to_cpu(policy.state_dict()),
@@ -492,11 +507,20 @@ def main() -> None:
                 "state": state,
                 "args": vars(args),
                 "heads": heads,
+                "arch": "pro_137_xl" if args.actor_dim >= 768 else "pro_137",
+                "model_kind": "single",
                 "pro_version": 1,
             },
             tmp,
         )
-        tmp.replace(path)
+        tmp.replace(target)
+        if not base.PACKED:
+            model_store.write_manifest(weight_dir, {
+                "name": args.name, "kind": "single",
+                "arch": "pro_137_xl" if args.actor_dim >= 768 else "pro_137",
+                "map": args.map, "kart": args.kart, "build": args.kart_build, "pet": args.flying_pet,
+                "bestSeconds": state.get("best"), "steps": state.get("steps"), "rounds": state.get("rounds"),
+            })
 
     hist = None
     obs = None

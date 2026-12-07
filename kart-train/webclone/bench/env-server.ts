@@ -9,7 +9,7 @@
 //   'Q'               -> exit
 import { readFileSync, readSync, writeFileSync, writeSync } from "node:fs";
 import { KartEnv, type DualBoost } from "./kartenv";
-import { RlEnv, OBS_DIM, PRO_OBS_DIM, N_ACTIONS, buildTrackInfo } from "./kartrl";
+import { RlEnv, OBS_DIM, PRO_OBS_DIM, FOUNDATION_NATIVE_OBS_DIM, N_ACTIONS, buildTrackInfo } from "./kartrl";
 import { GhostRecorder } from "./ksv";
 import { encodeAction } from "./action-space";
 import { FINISH_OBS_DIM } from "./finish-context";
@@ -17,13 +17,15 @@ import { loadRailRegistry } from "./rail-config";
 import { KsvReference } from "./ksv-reference";
 
 // kartArg: 0/absent = practice kart (original path); positive = ordinary kart's itemId from the CSV catalog.
-const [track, param, nArg, seedArg, mode, repeatArg, maxArg, officialArg, lapsArg, gaugeArg, flyingArg, wallArg, startSectionArg, kartArg, localWallArg, localStartArg, localEndArg, equalBranchesArg, wallSpeedArg, finishArg, driftGuardArg, miniBoostRewardArg, lowSpeedExceedRewardArg, reverseStartArg, shortcutRewardArg, shortcutPenaltyArg, shortcutPracticeArg, shortcutWallsArg, raceBoosterArg, raceSpeedArg, raceVersionArg, ksvReferenceArg, ksvTimeRewardArg, ksvRouteRewardArg, virtualWallsArg, kartBuildArg] = process.argv.slice(2);
-const proObs = process.env.KART_PRO_OBS === "1";
+const [track, param, nArg, seedArg, mode, repeatArg, maxArg, officialArg, lapsArg, gaugeArg, flyingArg, wallArg, startSectionArg, kartArg, localWallArg, localStartArg, localEndArg, equalBranchesArg, wallSpeedArg, finishArg, driftGuardArg, miniBoostRewardArg, lowSpeedExceedRewardArg, reverseStartArg, shortcutRewardArg, shortcutPenaltyArg, shortcutPracticeArg, shortcutWallsArg, raceBoosterArg, raceSpeedArg, raceVersionArg, ksvReferenceArg, ksvTimeRewardArg, ksvRouteRewardArg, virtualWallsArg, kartBuildArg, flyingPetArg] = process.argv.slice(2);
+const flyingPetId = Math.max(0, Math.trunc(Number(flyingPetArg ?? 0) || 0));
+const foundationObs = process.env.KART_FOUNDATION_OBS === "1";
+const proObs = foundationObs || process.env.KART_PRO_OBS === "1";
 const minRepressTicks = Math.max(0, Math.trunc(Number(process.env.KART_MIN_REPRESS_TICKS ?? 0)));
 const dualBoostEnv = process.env.KART_DUAL_BOOST as DualBoost | undefined;
 const dualBoost: DualBoost = dualBoostEnv === "keys" || dualBoostEnv === "assist" || dualBoostEnv === "auto"
   ? dualBoostEnv : (minRepressTicks > 0 ? "keys" : "auto");
-const finishAware = true, obsDim = proObs ? PRO_OBS_DIM : FINISH_OBS_DIM;
+const finishAware = true, obsDim = foundationObs ? FOUNDATION_NATIVE_OBS_DIM : (proObs ? PRO_OBS_DIM : FINISH_OBS_DIM);
 const N = Number(nArg ?? 8), repeat = Number(repeatArg ?? 2), maxSteps = Number(maxArg ?? 1000);
 const evalMode = mode === "eval";
 let trajectoryFile = evalMode ? process.env.KART_TRAJECTORY : undefined;
@@ -34,7 +36,7 @@ const railConfig = await loadRailRegistry(track!);
 const trackId = track!.replace(/^.*[\\/]/, "").replace(/-track\.1s$/i, "");
 const shared = new KartEnv({ track: track!, trackId,
   param: param!, laps: evalMode || finishAware ? Number(lapsArg ?? 2) : 1_000_000,
-  kartItemId: Number(kartArg ?? 0), kartBuild: kartBuildArg || undefined, shortcutWalls: shortcutWallsArg === "1" && mode !== "eval",
+  kartItemId: Number(kartArg ?? 0), kartBuild: kartBuildArg || undefined, flyingPet: flyingPetId, shortcutWalls: shortcutWallsArg === "1" && mode !== "eval",
   booster: raceBoosterArg === "1", speedGrade: Number(raceSpeedArg ?? 7), version: raceVersionArg || "国服",
   allowRouteSurfaces: (process.env.KART_EXPERIMENTAL_ROUTE_SURFACES ?? "").split(",").filter(Boolean), railConfig,
   virtualWalls: virtualWallsArg || undefined, dualBoost, minRepressTicks });
@@ -64,6 +66,7 @@ const envs = Array.from({ length: N }, (_, idx) => new RlEnv(shared, info,
       shortcutPenalty: Number(shortcutPenaltyArg ?? 0), shortcutPractice: Number(shortcutPracticeArg ?? 0),
       ksvReference, ksvTimeReward, ksvRouteReward,
       proObs,
+      foundationObs,
       timePenalty: evalMode ? 0 : Number(process.env.KART_TIME_PENALTY ?? 0),
       kineticShaping: evalMode ? 0 : Number(process.env.KART_KINETIC_SHAPING ?? 0),
       nitroShaping: evalMode ? 0 : Number(process.env.KART_NITRO_SHAPING ?? 0),
@@ -201,6 +204,8 @@ function saveTrajectory(e: RlEnv, done: number): void {
     race: {
       trackId,
       kart: { itemId: kartId },
+      flyingPet: flyingPetId > 0 ? { equipped: true, itemId: flyingPetId } : { equipped: false, itemId: null },
+      ...(kartBuildArg ? { build: kartBuildArg } : {}),
       laps,
       raceMs: e.raceMs,
       ticks: e.recordedTicks.length,
