@@ -273,16 +273,23 @@ class Hub:
 
     def package(self):
         """(version, zip bytes) of farm/pack, rebuilt when a file changes."""
-        files = sorted(p for p in PACK.iterdir() if p.is_file()) if PACK.exists() else []
-        stamp = [(p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in files]
+        entries = []
+        if PACK.exists():
+            for p in sorted(p for p in PACK.iterdir() if p.is_file()):
+                entries.append((p.name, p))
+            warp_dir = PACK / "warp_env"
+            if warp_dir.is_dir():
+                for p in sorted(p for p in warp_dir.iterdir() if p.is_file() and p.suffix == ".py"):
+                    entries.append((f"warp_env/{p.name}", p))
+        stamp = [(arc, p.stat().st_mtime_ns, p.stat().st_size) for arc, p in entries]
         if stamp != self.packed[0]:
             buffer, digest = io.BytesIO(), hashlib.sha256()
             with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-                for p in files:
+                for arc, p in entries:
                     content = p.read_bytes()
-                    digest.update(p.name.encode() + b"\0" + content)
-                    archive.writestr(p.name, content)
-            self.packed = (stamp, digest.hexdigest()[:16] if files else "", buffer.getvalue())
+                    digest.update(arc.encode() + b"\0" + content)
+                    archive.writestr(arc, content)
+            self.packed = (stamp, digest.hexdigest()[:16] if entries else "", buffer.getvalue())
         return self.packed[1], self.packed[2]
 
     def worker(self, name, key):
@@ -629,7 +636,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 # Python modules the packed trainer imports next to train.py.
-PACK_PYTHON = ("action_space.py", "race_options.py", "kart_build.py", "farm_benchmark.py", "virtual_walls.py")
+PACK_PYTHON = ("action_space.py", "race_options.py", "kart_build.py", "farm_benchmark.py", "virtual_walls.py", "warp_backend.py")
 
 
 def pack(maps):
@@ -640,6 +647,8 @@ def pack(maps):
     # Maps packed earlier stay in the package, and their files are refreshed with the rest.
     maps = sorted({*maps, *(p.name[:-len("-track.1s")] for p in PACK.glob("*-track.1s"))})
     names = ["env-server.mjs", "practiceV1-param.xml", "kart-profiles.json"]
+    if (train.CLIENT / "export-warp-assets.mjs").is_file():
+        names.append("export-warp-assets.mjs")
     if (train.CLIENT / "result_r01.ksv").is_file():
         names.append("result_r01.ksv")
     for map_id in maps:
@@ -649,6 +658,14 @@ def pack(maps):
         shutil.copyfile(train.CLIENT / name, PACK / name)
     for name in PACK_PYTHON:
         shutil.copyfile(HERE.parent / "rl" / name, PACK / name)
+    warp_src = HERE.parent / "warp_env"
+    warp_dst = PACK / "warp_env"
+    if warp_src.is_dir():
+        if warp_dst.is_dir():
+            shutil.rmtree(warp_dst)
+        warp_dst.mkdir()
+        for path in sorted(warp_src.glob("*.py")):
+            shutil.copyfile(path, warp_dst / path.name)
     # Virtual maps are data, not code: one small JSON per wall set.  The pack
     # is flat because workers reject archives that contain directories, so the
     # wall files sit next to train.py under their map ID.

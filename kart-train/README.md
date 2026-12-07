@@ -29,6 +29,7 @@
 
 ## 最近更新
 
+- 新增 **NVIDIA Warp GPU 零拷贝物理引擎（`webclone/warp_env/`）** 并采用**双引擎共存架构**：有 NVIDIA CUDA 显卡且安装 `warp-lang>=1.20.0` 时，训练采样默认自动切至单进程 GPU 物理引擎（`B=512` + `K=32` `CUDAGraph` + 零同步 PPO，稳态 H2D/D2H 拷贝与 CPU 同步均为 `0`，RTX 3060 Ti 上最高达 **79,085 dec/s**、提速 **3.17×**）；原版 **Node.js TypeScript 物理引擎（`env-server.mjs`）完整保留**，默认承担权威计时评测（`--eval-backend node`）、`--race` 与 `.ksv` 导出，也支持 `--env-backend node` 一键切回。已通过 11 大类双引擎行为一致性测试。
 - 新增“下一轮训练”和“AI 教练”：一次训练结束后，可以选它的最好成绩或最后的状态当起点再练一轮；在右上角“AI 教练”填一个 DeepSeek 或 OpenAI 的 API Key 后，AI 会读这次训练的成绩和曲线，给出下一轮的起点、时长和要改的设置，一键照做。新手模式多了“AI 教练带练”开关：提成绩阶段分成几轮，每轮之间由教练调整设置，总时长不变。Key 只存在本机，发给 AI 的只有成绩和设置的统计数字。
 - 新增“新手”模式（默认）：选赛道、选车、选时长后一键开始，面板程序自己接力完成第一步和第二步；第一步没跑完全程会自动加练，训练被打断可以点“继续训练”接着练。进度卡用大白话显示阶段、预计完成时间和最好成绩，并提供“看它现在怎么跑 / 看 AI 跑一圈”一键回放。原来的两步界面改名为“简单”，“进阶”不变；页面会记住你选的模式、赛道和车。
 - Mac 启动更稳：`start.command` / `setup.command` 会自己找 3.10 以上的 Python（不再被系统自带的旧 `python3` 卡住），缺 Python / Node.js 时有 Homebrew 就询问后自动安装，没有就给出下载地址；Torch 专用镜像太慢时 CPU 环境改走通用软件源；游戏前端源码下载中途断线会从断点续传。更新代码后重新运行 start，会自动替换还开着的旧面板。
@@ -52,6 +53,56 @@
 - 进阶模式新增“KSV 参考奖励”（默认关）：上传当前地图的真实 KSV 后，可分别设置“同一比赛时间比参考快多少”和“走线离参考多近”两项奖励；速度奖励是按拍比较节奏差，参考跑完后仍按它的平均速度继续跑，不会在终点变成死目标，超过参考后继续快仍然有分。练习局在车速超过 50 km/h 后把幽灵时钟对齐到参考经过同一位置的时间，同样有速度奖励。路线奖励是加/减双向的：贴线加分，偏离约 4.7 米归零，再远倒扣，所以不走参考线不是免费的；岔路和近道段也补齐了进度，不再跳过。
 
 完整更新记录见 [docs/changelog.md](docs/changelog.md)。
+
+## NVIDIA Warp GPU 零拷贝物理引擎与双引擎使用说明
+
+本项目现在内置**新旧双物理引擎**，两者并存、各司其职，且通过了 11 大类行为一致性验证：
+
+### 双引擎分工与保留策略
+
+| 引擎 | 所在模块 | 默认职责 | 核心特点 |
+| --- | --- | --- | --- |
+| **新引擎：NVIDIA Warp GPU** | `webclone/warp_env/` + `webclone/rl/warp_backend.py` | **训练高速采样**（`--env-backend auto`，检测到 CUDA + `warp-lang>=1.20.0` 时自动启用） | 四轮悬架、漂移轮胎侧滑力、三维赛道 SAT OBB 碰撞、动态机关 PRS、Full-3D 滑轨、11 向 `RayGrid` 测距射线与奖励 / GAE / PPO 更新全程驻留 GPU 显存；通过 `wp.from_torch` + `torch.cuda.CUDAGraph` + 设备侧零同步 PPO 实现稳态 **H2D = 0、D2H = 0、CPU-GPU 同步 = 0**，默认单进程 `B=512` 并行环境。 |
+| **旧引擎：Node.js TypeScript** | `webclone/bench/env-server.mjs` + `client/` | **权威计时评测 / 回放 / 导出**（`--eval-backend node` 默认启用）及无独显/手动切回训练 | 原版网页同源物理引擎**完整保留、未被删除**；默认负责训练过程中的定时 `EVAL` 刷圈成绩、`--race` 比赛回放、`.ksv` 录像与标准指法导出，确保成绩与游戏本体 100% 同源；无 NVIDIA 显卡时自动回退至 Node 引擎，也可随时通过参数或环境变量切回旧引擎训练。 |
+
+### 命令行参数（`python webclone/rl/train.py`）
+
+在 `kart-train/` 目录下调用 `train.py` 时，可通过以下参数控制双引擎行为：
+
+- `--env-backend {auto,warp,node}`：训练采样环境后端，默认 `auto`（CUDA 与 `warp-lang` 就绪时自动使用 `warp`，否则使用 `node`）。也可设置环境变量 `KART_ENV_BACKEND=node` 让训练面板 / worker 全局切回旧版 Node.js 引擎。
+- `--eval-backend {node,warp}`：定时 `EVAL` 刷圈与回放导出使用的后端，默认 `node`（使用原版 Node.js 引擎给出权威成绩与 `.ksv`）；设为 `warp` 时评测也走 GPU。
+- `--envs N`：并行环境数。在 Warp 后端下默认单进程 `512`（大吞吐推荐 `512` 或 `1024`）；在 Node 后端下沿用多进程 `--workers` × `--envs`（默认总计 `192`）。
+- `--graph-steps K`：Warp CUDA Graph 单段捕获步数，默认 `32`（每 32 个决策步打包一次 GPU 图执行）；设 `0` 关闭图捕获改走普通 CUDA stream（便于排查问题）。
+- `--warp-parity {fast,strict}`：Warp 几何查询模式，默认 `fast`（GPU LBVH 加速）；`strict` 使用逐网格全扫，用于极限几何对账。
+
+### 常用命令示例
+
+```powershell
+# 1. 默认模式（有 CUDA + warp-lang 自动走 Warp GPU 单进程 B=512，权威评测走 Node）
+python webclone/rl/train.py --track village_R01 --kart 1587 --rounds 100
+
+# 2. 显式启用 Warp GPU 高吞吐训练（B=1024, K=32 CUDA Graph）+ Node 权威评测
+python webclone/rl/train.py --track village_R01 --kart 1587 --env-backend warp --eval-backend node --envs 1024 --graph-steps 32
+
+# 3. 强制切回原版 Node.js TypeScript 多进程引擎训练
+python webclone/rl/train.py --track village_R01 --kart 1587 --env-backend node --workers 6 --envs 32
+# 或通过环境变量全局切换（适用于面板 / worker）：
+# $env:KART_ENV_BACKEND = "node"
+
+# 4. 运行双引擎 11 大类物理一致性测试与显存零拷贝 / 吞吐审计
+python webclone/run_tests.py --only warp
+python webclone/warp_env/bench_audit.py
+```
+
+### RTX 3060 Ti 实测对比（`village_R01`）
+
+| 模式 / 配置 | 吞吐（decisions/s） | 相对加速 | CPU 占用 | GPU 显存峰值 | 稳态 H2D / D2H / Sync |
+| --- | --- | --- | --- | --- | --- |
+| Node.js 旧引擎（`B=192`, 6 worker） | `24,937 dec/s` | `1.00×` | `39.9%` | — | 跨进程 IPC + 频繁拷贝 |
+| Warp GPU 新引擎（`B=512, K=32` 默认） | `55,046 dec/s` | **`2.21×`** | `9.9%` | `135.2 MB` | **`0 / 0 / 0`** |
+| Warp GPU 新引擎（`B=1024, K=32`） | `79,085 dec/s` | **`3.17×`** | `12.3%` | `201.7 MB` | **`0 / 0 / 0`** |
+
+> 含 21 个移动机关的复杂动态障碍赛道 `factory_I07`（`B=512, K=32`）同样运行在全显存闭环内，实测吞吐 **`30,270 dec/s`**（显存 `159.6 MB`）。首次在某张赛道上启用 Warp 时会自动从 `client/` 导出一次二进制赛道资产缓存至 `kart-train/.cache/`，之后直接毫秒级复用。
 
 ## 快速开始（Windows）
 

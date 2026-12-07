@@ -482,6 +482,8 @@ def prepare_python(folder, *, in_place=False, reuse_current=True):
     say("正在安装基础依赖，下载完成后这里可能暂时没有速度显示…")
     install([str(target), "-m", "pip", "install", "--upgrade", "pip", "--index-url", mirror])
     install([str(target), "-m", "pip", "install", "numpy>=1.26", "--index-url", mirror])
+    if gpu:
+        install([str(target), "-m", "pip", "install", "warp-lang>=1.20.0", "--index-url", mirror])
     # CUDA 12.8 includes RTX 50-series kernels. Resolve and download through
     # measured mirrors, then install ordinary dependencies from Aliyun.
     try:
@@ -600,9 +602,14 @@ class Training:
         archive = zipfile.ZipFile(io.BytesIO(self.call("/package")))
         self.pack.mkdir(exist_ok=True)
         for name in archive.namelist():
-            if name != Path(name).name:
+            if name == Path(name).name:
+                target_file = self.pack / name
+            elif re.fullmatch(r"warp_env/[A-Za-z0-9_]+\.py", name):
+                (self.pack / "warp_env").mkdir(exist_ok=True)
+                target_file = self.pack / name
+            else:
                 raise SystemExit("训练包里有不该出现的路径，已拒绝")
-            (self.pack / name).write_bytes(archive.read(name))
+            target_file.write_bytes(archive.read(name))
         (self.pack / "VERSION").write_text(version)
 
     def start(self, job, version):

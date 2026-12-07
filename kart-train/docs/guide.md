@@ -193,6 +193,8 @@ python webclone/run_tests.py
 
 脚本优先使用项目自带的 Node.js；没有时再查找系统 PATH。只运行部分测试组时，用逗号分隔组名，例如 `python webclone/run_tests.py --only rl,farm`。用 `python webclone/run_tests.py --list` 查看组名；调试测试时可加 `--skip-check` 跳过最后的 `setup_env.py --check`。任一组失败时脚本会以失败状态退出。
 
+针对 NVIDIA Warp GPU 物理引擎，可单独运行 `python webclone/run_tests.py --only warp` 执行 11 大类双引擎（Warp GPU vs. Node.js TS）行为一致性测试、空间 OBB / 动态机关 / 滑轨专项测试以及零拷贝 CUDA Graph 验证；运行 `python webclone/warp_env/bench_audit.py` 可执行 PyTorch Profiler 零拷贝审计（确认稳态 H2D/D2H 与主机同步均为 `0`）并测量本机吞吐对比。
+
 安装器和 worker 均使用阿里云普通依赖源；Torch 的版本索引和安装包都走上海交大镜像，南京镜像备用，不需要连接 PyTorch 官方源。根据实际使用的 Python 版本和系统选择兼容安装包，并核对镜像索引中的 SHA-256。索引连接超时或持续下载速度不超过 1 MiB/s 自动换源。两个镜像都失败时：有 NVIDIA 显卡的电脑明确报错（通用源没有对应的 CUDA 12.8 包，不会悄悄装成 CPU 版）；没有 NVIDIA 显卡的电脑改从阿里云普通依赖源用 pip 安装 CPU 版 Torch，慢一些但能装上。CUDA 使用 12.8，无须另装 CUDA Toolkit。
 
 游戏前端源码压缩包（约 250 MB）下载中途断线时，会在同一个来源上从断点续传，最多连续 5 次，每次都要比上次多下到一些内容才继续；续不动再换下一个来源。

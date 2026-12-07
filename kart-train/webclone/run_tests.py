@@ -92,6 +92,9 @@ TEST_GROUPS = [
         ["node", "section-walls.test.mjs"],
         ["node", "section-work.test.mjs"],
     ]},
+    {"name": "warp", "cwd": HERE / "warp_env" / "tests", "commands": [
+        ["-m", "unittest", "test_spatial_obb_order", "test_zero_copy_graph", "test_behavioral_parity", "test_obstacles_and_rails"],
+    ]},
     {"name": "setup-check", "cwd": ROOT, "commands": [
         ["setup_env.py", "--check"],
     ]},

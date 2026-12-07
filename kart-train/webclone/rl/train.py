@@ -34,6 +34,7 @@ import torch.nn as nn
 import kart_build
 import race_options
 import virtual_walls
+import warp_backend
 from action_space import HEADS, checkpoint_heads, encode_actions, policy_weights, observation_weights
 
 HERE = Path(__file__).resolve().parent
@@ -45,7 +46,8 @@ CLIENT = HERE if PACKED else HERE.parent / "KartSim-src" / "client"
 SOURCES = ["action-space.ts", "finish-context.ts", "kart-profile.ts", "kart-build.ts", "kartenv.ts", "kartrl.ts", "route-shortcuts.ts",
            "stationary-roads.ts", "rail-config.ts", "exceed-reward.ts", "ray-grid.ts", "reverse-guard.ts",
            "ksv.ts", "ksv-info.ts",
-           "ksv-graft.ts", "ksv-reference.ts", "ksv-merge.ts", "env-server.ts", "rho-extract.ts", "track-info.ts",
+           "ksv-graft.ts", "ksv-reference.ts", "ksv-merge.ts", "env-server.ts", "export-warp-assets.ts",
+           "rho-extract.ts", "track-info.ts",
            "obstacle-scene.ts",
            "virtual-walls.mjs"]
 TICK_S = 0.016
@@ -213,7 +215,7 @@ def prepare(map_id):
     # bench/fidelity.py and live/live.py copy some of these sources here too, so "this call copied nothing" does not
     # mean the bundles are current: each is redone whenever it is older than one of the sources.
     newest = max([(CLIENT / name).stat().st_mtime for name in SOURCES] + [(CLIENT / "race-format.mjs").stat().st_mtime])
-    for entry in ("env-server", "rho-extract", "ksv-info", "ksv-graft", "ksv-merge", "track-info"):
+    for entry in ("env-server", "export-warp-assets", "rho-extract", "ksv-info", "ksv-graft", "ksv-merge", "track-info"):
         out = CLIENT / f"{entry}.mjs"
         if not out.exists() or out.stat().st_mtime < newest:
             run(["node", "esbuild-bench.mjs", f"{entry}.ts", f"{entry}.mjs"], CLIENT)
@@ -775,6 +777,14 @@ def main():
                     help="extra metres per metre driven near the KSV line (0 = off)")
     ap.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto",
                     help="compute device (default: CUDA when available, else the Apple GPU for the network update, else CPU)")
+    ap.add_argument("--env-backend", choices=("auto", "warp", "node"), default="auto",
+                    help="training physics backend: auto (GPU Warp when CUDA+warp available), warp, or node")
+    ap.add_argument("--eval-backend", choices=("node", "warp"), default="node",
+                    help="timed evaluation backend (default: authoritative node env-server.mjs)")
+    ap.add_argument("--graph-steps", type=int, default=32,
+                    help="decisions per CUDA Graph chunk when using --env-backend warp (0 = eager GPU stream)")
+    ap.add_argument("--warp-parity", choices=("fast", "strict"), default="fast",
+                    help="Warp ray-query parity mode: fast (LBVH) or strict (4m CSR cell grid)")
     args = ap.parse_args()
     try:
         race_setting = race_options.normalize(args.mode, args.speed_version, args.speed_tier, args.kart_build)
@@ -924,6 +934,35 @@ def main():
             ap.error(error)
     args.laps = args.laps or int(about["laps"])
     device = choose_device(args.device, racing=args.race)
+    try:
+        active_env_backend = warp_backend.resolve_env_backend(
+            args.env_backend,
+            device=device,
+            racing=args.race,
+            remote_workers=args.remote_workers,
+            sim_for=args.sim_for,
+            auto_load=args.auto_load,
+            async_update=args.async_update,
+        )
+    except ValueError as error:
+        ap.error(str(error))
+    if active_env_backend == "warp":
+        def _flag_given(flag):
+            return any(a == flag or a.startswith(flag + "=") for a in sys.argv[1:])
+        if not _flag_given("--envs") and not _flag_given("--workers") and not os.environ.get("KART_FARM_WORKERS"):
+            args.workers, args.envs = 1, 512
+        elif _flag_given("--envs") and not _flag_given("--workers"):
+            args.workers = 1
+        try:
+            effective_graph_steps = warp_backend.effective_graph_steps(
+                args.rollout, args.graph_steps, explicit=_flag_given("--graph-steps")
+            )
+        except ValueError as error:
+            ap.error(str(error))
+    else:
+        effective_graph_steps = 0
+    if args.eval_backend == "warp" and (device.type != "cuda" or not warp_backend.warp_available()):
+        ap.error("--eval-backend warp requires a CUDA device with warp-lang installed")
     # On the Apple GPU every call costs a fixed fraction of a millisecond whatever the batch: choosing
     # actions for a few dozen karts is about three times slower there than on the CPU, while the
     # 4096-sample update is faster. So the work is split: a CPU copy of the policy drives, the GPU copy learns.
@@ -951,6 +990,25 @@ def main():
         if record is not None:
             record_env = {**os.environ, "KART_KSV": str(Path(record).resolve()), "KART_KSV_LOOK": str(look.resolve()),
                           "KART_KSV_NAME": record_name, "KART_KSV_KART": str(args.kart)}
+        if args.eval_backend == "warp" and record is None and ghost is None:
+            WarpKartVecEnv, _, _ = warp_backend.load_warp_components()
+            return WarpKartVecEnv(
+                str(CLIENT / track), 1, seed=999, mode="eval",
+                repeat=args.repeat, max_steps=int(300 / (args.repeat * TICK_S)),
+                official_prob=1.0, laps=args.laps,
+                local_wall_penalty=args.local_wall_penalty,
+                local_section_start=args.local_section_start, local_section_end=args.local_section_end,
+                kart=args.kart, kart_build=race_options.build_of(race_setting),
+                equal_branch_progress=args.equal_branch_progress,
+                finish_aware=args.finish_aware, finish_drift_guard=args.finish_drift_guard,
+                shortcut_reward=args.shortcut_reward, shortcut_penalty=args.shortcut_penalty,
+                shortcut_practice=args.shortcut_practice, shortcut_walls=False,
+                race_booster=bool(race_options.booster(race_setting[0])),
+                race_speed=int(race_options.speed(*race_setting)),
+                race_version=str(race_setting[1]),
+                virtual_wall_file=str(virtual_wall_file) if virtual_wall_file else "",
+                parity=args.warp_parity, device=device,
+            )
         return VecEnv([Worker(track, 1, 999, "eval", args.repeat, int(300 / (args.repeat * TICK_S)), 1, args.laps,
                               local_wall_penalty=args.local_wall_penalty,
                               local_section_start=args.local_section_start, local_section_end=args.local_section_end,
@@ -1017,18 +1075,53 @@ def main():
                       ksv_route_reward=args.ksv_route_reward,
                       virtual_wall_file=str(virtual_wall_file) if virtual_wall_file else "", remote=remote)
 
-    remote = accept_remote(args.remote_port, args.remote_workers, args.remote_wait, out / "STOP") if args.remote_workers else []
-    env = VecEnv([make_worker(i) for i in range(args.workers)] +
-                 [make_worker(args.workers + i, connection) for i, connection in enumerate(remote)])
-    B, T, D = env.total, args.rollout, env.obs_dim
-    groups = pipeline_groups(len(env.workers), args.pipeline)
-    spans = [(lo * env.n, hi * env.n) for lo, hi in groups]
-    print(f"map={args.map} track={track} lapLength={env.lap_length:.0f} m envs={B} obsDim={D} device={device} "
-          f"decision={args.repeat * TICK_S * 1000:.0f} ms "
-          f"race={race_options.label(*race_setting)} "
-          f"actions={args.steer_choices * 24} heads={heads} "
-          f"threads={torch_threads} inferenceThreads={inference_threads} pipeline={len(groups)} "
-          f"remoteWorkers={len(remote)}", flush=True)
+    use_warp = active_env_backend == "warp"
+    if use_warp:
+        WarpKartVecEnv, RolloutGraphRunner, ZeroSyncPpoLearner = warp_backend.load_warp_components()
+        remote = []
+        total_envs = args.workers * args.envs
+        env = WarpKartVecEnv(
+            str(CLIENT / track), total_envs, seed=args.seed * 100, mode="train",
+            repeat=args.repeat, max_steps=args.episode_steps, official_prob=args.official, laps=args.laps,
+            gauge_reward=args.gauge_reward, flying_start=args.flying_start, wall_penalty=args.wall_penalty,
+            start_section=args.start_section, kart=args.kart, kart_build=race_options.build_of(race_setting),
+            finish_aware=args.finish_aware, finish_drift_guard=args.finish_drift_guard,
+            local_wall_penalty=args.local_wall_penalty, local_section_start=args.local_section_start,
+            local_section_end=args.local_section_end, equal_branch_progress=args.equal_branch_progress,
+            wall_speed_penalty=args.wall_speed_penalty, mini_boost_reward=args.mini_boost_reward,
+            low_speed_exceed_reward=args.low_speed_exceed_reward, reverse_start=args.reverse_start,
+            shortcut_reward=args.shortcut_reward, shortcut_penalty=args.shortcut_penalty,
+            shortcut_practice=args.shortcut_practice, shortcut_walls=args.shortcut_walls,
+            race_booster=bool(race_options.booster(race_setting[0])),
+            race_speed=int(race_options.speed(*race_setting)),
+            race_version=str(race_setting[1]),
+            ksv_reference=args.ksv_reference, ksv_time_reward=args.ksv_time_reward,
+            ksv_route_reward=args.ksv_route_reward,
+            virtual_wall_file=str(virtual_wall_file) if virtual_wall_file else "",
+            parity=args.warp_parity, device=device,
+        )
+        B, T, D = env.total, args.rollout, env.obs_dim
+        groups, spans = [(0, 1)], [(0, B)]
+        print(f"map={args.map} track={track} lapLength={env.lap_length:.0f} m envs={B} obsDim={D} device={device} "
+              f"backend=warp graphSteps={effective_graph_steps} parity={args.warp_parity} evalBackend={args.eval_backend} "
+              f"decision={args.repeat * TICK_S * 1000:.0f} ms "
+              f"race={race_options.label(*race_setting)} "
+              f"actions={args.steer_choices * 24} heads={heads} "
+              f"threads={torch_threads} inferenceThreads={inference_threads}", flush=True)
+    else:
+        remote = accept_remote(args.remote_port, args.remote_workers, args.remote_wait, out / "STOP") if args.remote_workers else []
+        env = VecEnv([make_worker(i) for i in range(args.workers)] +
+                     [make_worker(args.workers + i, connection) for i, connection in enumerate(remote)])
+        B, T, D = env.total, args.rollout, env.obs_dim
+        groups = pipeline_groups(len(env.workers), args.pipeline)
+        spans = [(lo * env.n, hi * env.n) for lo, hi in groups]
+        print(f"map={args.map} track={track} lapLength={env.lap_length:.0f} m envs={B} obsDim={D} device={device} "
+              f"backend=node evalBackend={args.eval_backend} "
+              f"decision={args.repeat * TICK_S * 1000:.0f} ms "
+              f"race={race_options.label(*race_setting)} "
+              f"actions={args.steer_choices * 24} heads={heads} "
+              f"threads={torch_threads} inferenceThreads={inference_threads} pipeline={len(groups)} "
+              f"remoteWorkers={len(remote)}", flush=True)
 
     def save(path):
         temporary = path.with_suffix(".tmp")
@@ -1049,18 +1142,42 @@ def main():
     returns_acc = np.zeros(B, dtype=np.float64)
     # The random warm-up drive is acting too: with a split device it stays on the CPU.
     warm_device = torch.device("cpu") if split else device
-    obs = torch.from_numpy(env.reset()).to(warm_device)
-    if state["steps"] == 0:
-        # Standing starts alone make a useless normaliser (every speed is zero): drive a little first.
-        warm = [obs]
-        for _ in range(150):
-            action = torch.stack([torch.randint(0, h, (B,), device=warm_device) for h in heads], -1)
+    runner = ppo_learner = ev_upd_start = ev_upd_end = None
+    if use_warp:
+        obs_gpu = env.reset_gpu(force_mode=1)
+        if state["steps"] == 0:
+            warm = [obs_gpu.clone()]
             warm_accel = 2 if args.reverse_start else 1
-            action[:, 1] = torch.where(torch.rand(B, device=warm_device) < 0.8, warm_accel, action[:, 1])
-            obs = torch.from_numpy(env.step(encode(action))[0]).to(warm_device)
-            warm.append(obs)
-        policy.update_norm(torch.cat(warm).to(device))
+            for _ in range(150):
+                action = torch.stack([torch.randint(0, h, (B,), device=device) for h in heads], -1)
+                action[:, 1] = torch.where(torch.rand(B, device=device) < 0.8, warm_accel, action[:, 1])
+                obs_gpu = env.step_gpu(action)[0]
+                warm.append(obs_gpu.clone())
+            policy.update_norm(torch.cat(warm, dim=0))
+            env.reset_gpu(force_mode=1)
+        torch.cuda.synchronize(device)
+        runner = RolloutGraphRunner(
+            env, policy, T=T, gamma=args.gamma,
+            graph_steps=effective_graph_steps,
+            ret_var=state["ret_var"], ret_count=state["ret_count"],
+        )
+        ppo_learner = ZeroSyncPpoLearner(policy, optim, T=T, B=B, device=device)
+        ev_upd_start = torch.cuda.Event(enable_timing=True)
+        ev_upd_end = torch.cuda.Event(enable_timing=True)
+        obs = env.obs_t
+    else:
         obs = torch.from_numpy(env.reset()).to(warm_device)
+        if state["steps"] == 0:
+            # Standing starts alone make a useless normaliser (every speed is zero): drive a little first.
+            warm = [obs]
+            for _ in range(150):
+                action = torch.stack([torch.randint(0, h, (B,), device=warm_device) for h in heads], -1)
+                warm_accel = 2 if args.reverse_start else 1
+                action[:, 1] = torch.where(torch.rand(B, device=warm_device) < 0.8, warm_accel, action[:, 1])
+                obs = torch.from_numpy(env.step(encode(action))[0]).to(warm_device)
+                warm.append(obs)
+            policy.update_norm(torch.cat(warm).to(device))
+            obs = torch.from_numpy(env.reset()).to(warm_device)
     # With --async-update a CPU copy of the policy drives the next round while a thread updates the network.
     # A split device always drives with a CPU copy, refreshed after every update.
     separate_actor = args.async_update or split
@@ -1201,86 +1318,112 @@ def main():
                 publish_load()
         round_start, sim_s = time.time(), 0.0
         cpu_start = system_cpu_times()
-        if not args.async_update and inference_threads != torch_threads:
-            torch.set_num_threads(inference_threads)
-        ep_m, ep_s, outcomes = [], [], np.zeros(len(OUTCOMES))
-        obs_buf = torch.empty(T, B, D, device=act_device)
-        act_buf = torch.empty(T, B, len(heads), dtype=torch.long, device=act_device)
-        logp_buf, rew_buf, done_buf, val_buf = (torch.empty(T, B, device=act_device) for _ in range(4))
-
-        def launch(group, t, current):
-            # Choose and send one group's actions; the other groups keep simulating meanwhile.
-            lo, hi = spans[group]
-            action, logp, value = actor.act(current)
-            obs_buf[t, lo:hi], act_buf[t, lo:hi], logp_buf[t, lo:hi], val_buf[t, lo:hi] = current, action, logp, value
-            env.send_actions(encode(action), *groups[group])
-
-        for group, (lo, hi) in enumerate(spans):
-            launch(group, 0, obs[lo:hi])
-        for t in range(T):
-            next_obs = torch.empty_like(obs)
-            tail = np.empty((B, 6), dtype=np.float32)
-            bootstrap = []
-            for group, (lo, hi) in enumerate(spans):
-                tick = time.time()
-                part_nxt, part_final, tail[lo:hi] = env.receive(*groups[group])
-                sim_s += time.time() - tick
-                part_cut = np.nonzero(tail[lo:hi, 1] == 2)[0]
-                if len(part_cut):  # time limit: the race would have gone on, so bootstrap from the last state
-                    bootstrap.append((lo + part_cut, actor.value(torch.from_numpy(part_final[part_cut]).to(act_device))))
-                current = torch.from_numpy(part_nxt).to(act_device)
-                next_obs[lo:hi] = current
-                if t + 1 < T:
-                    launch(group, t + 1, current)
-            reward, done = tail[:, 0].astype(np.float64), tail[:, 1]
-            # Scale rewards by the running spread of discounted returns so value targets stay O(1).
-            returns_acc = returns_acc * args.gamma + reward
-            batch_var, n = returns_acc.var(), B
-            total = state["ret_count"] + n
-            state["ret_var"] = (state["ret_var"] * state["ret_count"] + batch_var * n) / total
-            state["ret_count"] = total
-            scaled = torch.from_numpy(reward / (state["ret_var"] ** 0.5 + 1e-8)).float().to(act_device)
-            ended = np.nonzero(done)[0]
-            if len(ended):
-                returns_acc[ended] = 0
-                for i in ended:
-                    seconds = tail[i, 4] * args.repeat * TICK_S
-                    ep_m.append(tail[i, 3]); ep_s.append(seconds); outcomes[int(tail[i, 2])] += 1
-            for cut, cut_value in bootstrap:
-                scaled[cut] += args.gamma * cut_value
-            rew_buf[t] = scaled
-            done_buf[t] = torch.from_numpy((done != 0).astype(np.float32)).to(act_device)
-            obs = next_obs
-
-        last_value = actor.value(obs)
-        samples = (obs_buf, act_buf, logp_buf, rew_buf, done_buf, val_buf, last_value)
-        update_start = time.time()
-        if args.async_update:
-            # Collect the update that ran while this round drove; this round's starts after timing and evaluation.
-            kls, v_losses, entropies = pending.join() if pending is not None else ([], [], [])
-            pending = None
+        if use_warp:
+            samples = runner.run_round_async()
+            ev_upd_start.record()
+            ppo_learner.learn_async(
+                *samples,
+                gamma=args.gamma, lam=args.lam, epochs=args.epochs, minibatch=args.minibatch,
+                clip=args.clip, entropy_coef=args.entropy, max_kl=args.max_kl,
+            )
+            ev_upd_end.record()
+            torch.cuda.synchronize(device)
+            rstats = runner.read_round_stats_after_sync()
+            kl_m, vl_m, ent_m, mb_cnt = ppo_learner.read_metrics_after_sync()
+            state["ret_var"] = rstats["ret_var"]
+            state["ret_count"] = rstats["ret_count"]
+            sim_s = rstats["sim_s"]
+            update_s = float(ev_upd_start.elapsed_time(ev_upd_end)) / 1000.0
+            kls = [kl_m] if mb_cnt > 0 else []
+            v_losses = [vl_m] if mb_cnt > 0 else []
+            entropies = [ent_m] if mb_cnt > 0 else []
+            outcomes = rstats["outcomes"]
+            ep_count = rstats["ep_count"]
+            speed = float(rstats["ep_m_sum"] / max(rstats["ep_s_sum"], 1e-6)) if ep_count > 0 else 0.0
+            mean_ep_m = float(rstats["ep_m_sum"] / ep_count) if ep_count > 0 else 0.0
+            episodes = max(1, ep_count)
         else:
-            if inference_threads != torch_threads:
-                torch.set_num_threads(torch_threads)
-            # macOS frees what Apple GPU calls leave behind only when their thread ends: on the main thread
-            # that piles up round after round (about 0.1 MB each), so the update runs on a thread of its own.
-            kls, v_losses, entropies = Background(learn, *samples).join() if split else learn(*samples)
-        if split:
-            # The CPU copy drives the timed race below and, without --async-update, the next round.
-            actor.load_state_dict(policy.state_dict())
+            if not args.async_update and inference_threads != torch_threads:
+                torch.set_num_threads(inference_threads)
+            ep_m, ep_s, outcomes = [], [], np.zeros(len(OUTCOMES))
+            obs_buf = torch.empty(T, B, D, device=act_device)
+            act_buf = torch.empty(T, B, len(heads), dtype=torch.long, device=act_device)
+            logp_buf, rew_buf, done_buf, val_buf = (torch.empty(T, B, device=act_device) for _ in range(4))
+
+            def launch(group, t, current):
+                # Choose and send one group's actions; the other groups keep simulating meanwhile.
+                lo, hi = spans[group]
+                action, logp, value = actor.act(current)
+                obs_buf[t, lo:hi], act_buf[t, lo:hi], logp_buf[t, lo:hi], val_buf[t, lo:hi] = current, action, logp, value
+                env.send_actions(encode(action), *groups[group])
+
+            for group, (lo, hi) in enumerate(spans):
+                launch(group, 0, obs[lo:hi])
+            for t in range(T):
+                next_obs = torch.empty_like(obs)
+                tail = np.empty((B, 6), dtype=np.float32)
+                bootstrap = []
+                for group, (lo, hi) in enumerate(spans):
+                    tick = time.time()
+                    part_nxt, part_final, tail[lo:hi] = env.receive(*groups[group])
+                    sim_s += time.time() - tick
+                    part_cut = np.nonzero(tail[lo:hi, 1] == 2)[0]
+                    if len(part_cut):  # time limit: the race would have gone on, so bootstrap from the last state
+                        bootstrap.append((lo + part_cut, actor.value(torch.from_numpy(part_final[part_cut]).to(act_device))))
+                    current = torch.from_numpy(part_nxt).to(act_device)
+                    next_obs[lo:hi] = current
+                    if t + 1 < T:
+                        launch(group, t + 1, current)
+                reward, done = tail[:, 0].astype(np.float64), tail[:, 1]
+                # Scale rewards by the running spread of discounted returns so value targets stay O(1).
+                returns_acc = returns_acc * args.gamma + reward
+                batch_var, n = returns_acc.var(), B
+                total = state["ret_count"] + n
+                state["ret_var"] = (state["ret_var"] * state["ret_count"] + batch_var * n) / total
+                state["ret_count"] = total
+                scaled = torch.from_numpy(reward / (state["ret_var"] ** 0.5 + 1e-8)).float().to(act_device)
+                ended = np.nonzero(done)[0]
+                if len(ended):
+                    returns_acc[ended] = 0
+                    for i in ended:
+                        seconds = tail[i, 4] * args.repeat * TICK_S
+                        ep_m.append(tail[i, 3]); ep_s.append(seconds); outcomes[int(tail[i, 2])] += 1
+                for cut, cut_value in bootstrap:
+                    scaled[cut] += args.gamma * cut_value
+                rew_buf[t] = scaled
+                done_buf[t] = torch.from_numpy((done != 0).astype(np.float32)).to(act_device)
+                obs = next_obs
+
+            last_value = actor.value(obs)
+            samples = (obs_buf, act_buf, logp_buf, rew_buf, done_buf, val_buf, last_value)
+            update_start = time.time()
+            if args.async_update:
+                # Collect the update that ran while this round drove; this round's starts after timing and evaluation.
+                kls, v_losses, entropies = pending.join() if pending is not None else ([], [], [])
+                pending = None
+            else:
+                if inference_threads != torch_threads:
+                    torch.set_num_threads(torch_threads)
+                # macOS frees what Apple GPU calls leave behind only when their thread ends: on the main thread
+                # that piles up round after round (about 0.1 MB each), so the update runs on a thread of its own.
+                kls, v_losses, entropies = Background(learn, *samples).join() if split else learn(*samples)
+            if split:
+                # The CPU copy drives the timed race below and, without --async-update, the next round.
+                actor.load_state_dict(policy.state_dict())
+            update_s = time.time() - update_start
+            speed = float(np.sum(ep_m) / max(np.sum(ep_s), 1e-6)) if ep_m else 0.0
+            mean_ep_m = float(np.mean(ep_m)) if ep_m else 0.0
+            episodes = max(1, len(ep_m))
         state["steps"] += T * B
         state["rounds"] += 1
         round_s = time.time() - round_start
-        update_s = time.time() - update_start
         fps = T * B / round_s
         hours = (time.time() - started) / 3600
-        speed = float(np.sum(ep_m) / max(np.sum(ep_s), 1e-6)) if ep_m else 0.0
-        episodes = max(1, len(ep_m))
-        row = [state["rounds"], state["steps"], f"{hours:.3f}", f"{fps:.0f}", f"{speed:.2f}", f"{np.mean(ep_m) if ep_m else 0:.0f}",
+        row = [state["rounds"], state["steps"], f"{hours:.3f}", f"{fps:.0f}", f"{speed:.2f}", f"{mean_ep_m:.0f}",
                f"{outcomes[2] / episodes:.2f}", f"{(outcomes[3] + outcomes[4]) / episodes:.2f}",
                f"{average(entropies):.3f}", f"{average(kls):.4f}", f"{average(v_losses):.4f}"]
         line = (f"round {state['rounds']:4d} decisions={state['steps'] / 1e6:6.2f}M fps={fps:6.0f} speed={speed * 3.6:5.1f} km/h "
-                f"episode={np.mean(ep_m) if ep_m else 0:5.0f} m fell={outcomes[2] / episodes:.2f} stalled={(outcomes[3] + outcomes[4]) / episodes:.2f} "
+                f"episode={mean_ep_m:5.0f} m fell={outcomes[2] / episodes:.2f} stalled={(outcomes[3] + outcomes[4]) / episodes:.2f} "
                 f"entropy={average(entropies):.2f} kl={average(kls):.4f} "
                 # Where the round went: the kart simulation, the network update; the rest is choosing actions.
                 f"| sim={sim_s / round_s:.0%} update={update_s / round_s:.0%}")
@@ -1351,9 +1494,11 @@ def main():
                         actor.load_state_dict(policy.state_dict())
                     # Discard Adam's momentum from the degraded policy and reduce the update size.
                     reduced_lr = min(group["lr"] for group in optim.param_groups) * 0.5
-                    optim = torch.optim.Adam(policy.parameters(), lr=reduced_lr, eps=1e-5)
+                    optim = ppo_learner.reset_optimizer(reduced_lr) if use_warp else torch.optim.Adam(policy.parameters(), lr=reduced_lr, eps=1e-5)
                     state["ret_var"] = best_ckpt["state"].get("ret_var", state["ret_var"])
                     state["ret_count"] = best_ckpt["state"].get("ret_count", state["ret_count"])
+                    if use_warp:
+                        runner.set_return_stats(state["ret_var"], state["ret_count"], reset_acc=True)
                     state["regression_evals"] = 0
                     line += (f"\nROLLBACK restored best.pt after {args.rollback_patience} regressed evaluations; "
                              f"next learning rate={reduced_lr:g}")

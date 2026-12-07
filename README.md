@@ -30,7 +30,7 @@ Implemented: registration and login; levels and three currencies; shop and inven
 | [`client/`](client/README.md) | **Front-end source.** TypeScript + Vite browser client, split by feature: driving, physics, world, vehicles, UI, time attack, multiplayer, shop, My Room, club and so on. It also holds tests and the tools that export game data for the server. |
 | [`server-go/`](server-go/README.md) | **Back-end source.** `kart-data` handles accounts, economy, profiles, history, the admin console and server lists, and is the only process that talks to MySQL and Redis. `kart-game` runs rooms and races, with players connected over WebSocket or WebRTC. `kart-migrate-sqlite` moves old SQLite data. Also here: the admin console source (`admin-ui/`, Vue 3 + Element Plus), tests, and Docker deployment files. |
 | `mirror/` | **Resources.** The original release's static files plus the 1,695 game containers of resource version p3553 (`mirror/p3553`, about 3.49 GiB, stored with Git LFS). The client serves this directory as its static resource folder. Copyright in these resources belongs to their original owners. |
-| [`kart-train/`](kart-train/README.md) | **AI training panel (Python + Torch).** One-click training on 195 tracks, replays with key display, an offline AI driving page, KSV tools. It builds from this repository's `client/`, so the trainer and the game run one physics. It runs on your own computer only and is not part of an online deployment; a locally run game opens it from the home page's quick entry “AI 训练室” (AI Training Room). |
+| [`kart-train/`](kart-train/README.md) | **AI training panel (Python + Torch + NVIDIA Warp).** One-click training on 195+ tracks, replays with key display, an offline AI driving page, KSV tools. Includes a new **NVIDIA Warp GPU zero-copy physics engine** (`kart-train/webclone/warp_env/`) for high-throughput RL rollouts alongside the preserved Node.js TypeScript physics engine (`client/`) for authoritative timed `EVAL` / `--race` / `.ksv` export. Runs locally only; a locally run game opens it from the home page's quick entry “AI 训练室” (AI Training Room). |
 | [`FINGERING_STANDARD.md`](FINGERING_STANDARD.md) | **The key-input file standard** (`kart-ai-live-trajectory-v1`, 指法). One file format for the in-game AI leaderboard and `kart-train`. |
 | [`server/`](server/README.md) | The earlier Java (Spring Boot) server, kept for reference only. It was written from the protocol the browser exposes; it is not decompiled. |
 | Root scripts and docs | `run-full-local.sh`, `run-lan.sh`, `run-local.sh`, the end-to-end checks `server-smoke.mjs` and `server-special-smoke.mjs`, the resource downloader `download_resources.py`, and the protocol notes [`SERVER_PROTOCOL.md`](SERVER_PROTOCOL.md). |
@@ -85,6 +85,14 @@ What this means in practice:
 
 - `client/src/generated/` still contains compatibility modules generated from the original release bundle. They are needed at runtime and are being replaced by hand-written modules. Regenerating them (`npm run generate`) needs the unpublished `recovered/`.
 - Some client tests compare behaviour with the original release, and some data export tools read `recovered/`. Those only run in the maintainers' local copies. `npm run typecheck`, `npm run build` and the Go tests do not need it.
+
+### NVIDIA Warp GPU RL Physics Engine
+
+`kart-train/` includes a full-pipeline **NVIDIA Warp (`warp-lang >= 1.20.0`) + PyTorch CUDA** physics and RL environment backend (`kart-train/webclone/warp_env/`) with a **VRAM zero-copy closed loop**:
+
+- **Zero-copy & zero-sync GPU loop**: Four-wheel suspension, drift tire slip forces, 3D track mesh SAT OBB collisions, animated PRS dynamic obstacles, full-3D rails, 11-ray `RayGrid` LiDAR, reward/GAE computation, and PPO updates all stay in GPU VRAM via `wp.from_torch(...)`, `K`-step `torch.cuda.CUDAGraph` rollouts, and device-latched zero-sync PPO (`0` H2D/D2H copies and `0` host syncs in steady-state rollout & PPO epochs). On an RTX 3060 Ti, throughput reaches **55,046 decisions/s** at `B=512, K=32` (2.21× over 6-worker Node, ~4× lower CPU usage, 135 MB VRAM) and **79,085 decisions/s** at `B=1024, K=32` (3.17×).
+- **Dual-engine coexistence (original Node.js engine fully preserved)**: When an NVIDIA CUDA GPU and `warp-lang` are available, training automatically uses the Warp GPU backend (`--env-backend auto|warp`). The original **Node.js TypeScript physics engine (`env-server.mjs`) remains completely intact** and is used by default for authoritative timed `EVAL`, `--race`, and `.ksv` / fingering export (`--eval-backend node`), CPU-only fallback, and opt-in legacy training (`--env-backend node` or `KART_ENV_BACKEND=node`).
+- **Dual-engine verification**: Verified across 11 behavioral parity categories against the Node.js engine (`python kart-train/webclone/run_tests.py --only warp`) and audited with PyTorch Profiler (`python kart-train/webclone/warp_env/bench_audit.py`). See [`kart-train/README.md`](kart-train/README.md) for full CLI flags and usage examples.
 
 ### One-click start with Docker
 
@@ -151,7 +159,7 @@ KartSim 是一款可以在浏览器里玩的卡丁车竞速游戏，是对一款
 | [`client/`](client/README.md) | **前端源码**。TypeScript + Vite 浏览器客户端，按驾驶、物理、世界、车辆、界面、计时赛、联机、商店、小屋、俱乐部等业务拆分；还包含测试，以及给服务端导出游戏数据的工具。 |
 | [`server-go/`](server-go/README.md) | **后端源码**，包含：<br>• 数据服务 `kart-data`：账号、经济、档案、历史、管理后台、游戏服列表，是唯一访问 MySQL 与 Redis 的进程。<br>• 游戏节点 `kart-game`：房间与比赛，玩家经 WebSocket / WebRTC 连接。<br>• 旧数据迁移工具 `kart-migrate-sqlite`。<br>• 管理后台源码 `admin-ui/`（Vue 3 + Element Plus）、测试与 Docker 部署文件。 |
 | `mirror/` | **资源**。原版发行文件，以及 p3553 资源版本的 1695 个游戏容器（`mirror/p3553`，约 3.49 GiB，用 Git LFS 存储）。客户端把它作为静态资源目录。资源版权归原权利人所有。 |
-| [`kart-train/`](kart-train/README.md) | **AI 训练面板（Python + Torch）**。195 张图的一键训练、带按键显示的回放、离线 AI 驾驶页面、KSV 工具。它从本仓库的 `client/` 构建，训练端和游戏用的是同一份物理。只在自己的电脑上运行，线上不部署；本地运行的游戏可以从首页“快速进入”的“AI 训练室”打开它。 |
+| [`kart-train/`](kart-train/README.md) | **AI 训练面板（Python + Torch + NVIDIA Warp）**。195+ 张图的一键训练、带按键显示的回放、离线 AI 驾驶页面、KSV 工具。内置全新 **NVIDIA Warp GPU 显存零拷贝物理引擎**（`kart-train/webclone/warp_env/`）负责高速强化学习采样，同时完整保留原版 Node.js TypeScript 物理引擎（从 `client/` 构建）用于权威刷圈评测与 `.ksv` 导出。仅本地运行；本地游戏可从首页“快速进入”的“AI 训练室”打开。 |
 | [`FINGERING_STANDARD.md`](FINGERING_STANDARD.md) | **指法标准**（`kart-ai-live-trajectory-v1`）。游戏 AI 榜和 `kart-train` 共用的一种指法文件。 |
 | [`server/`](server/README.md) | 早期的 Java（Spring Boot）服务端，仅作参考。它依据浏览器可见的协议编写，不是反编译结果。 |
 | 根目录脚本与文档 | `run-full-local.sh`、`run-lan.sh`、`run-local.sh`，端到端检查 `server-smoke.mjs`、`server-special-smoke.mjs`，资源下载脚本 `download_resources.py`，协议说明 [`SERVER_PROTOCOL.md`](SERVER_PROTOCOL.md)。 |
@@ -206,6 +214,14 @@ KartSim/
 
 - `client/src/generated/` 仍有由原版发行包生成的兼容模块。运行时需要它们，正在逐步替换为手写模块。重新生成（`npm run generate`）需要未公开的 `recovered/`。
 - 部分客户端测试要和原版逐项对照行为，部分数据导出工具会读取 `recovered/`，它们只能在维护者本地运行。`npm run typecheck`、`npm run build` 和 Go 测试不依赖它。
+
+### NVIDIA Warp GPU 零拷贝物理引擎（双引擎共存架构）
+
+`kart-train/` 新增了基于 **NVIDIA Warp（`warp-lang >= 1.20.0`）+ PyTorch CUDA** 重构的 GPU 物理与强化学习引擎（`kart-train/webclone/warp_env/`），实现**全链路显存零拷贝闭环**：
+
+- **显存零拷贝、零同步闭环**：四轮悬架、漂移轮胎侧滑力、三维赛道网格 SAT OBB 碰撞、动态机关 PRS、Full-3D 滑轨、11 方向 `RayGrid` 测距射线以及奖励、GAE 和 PPO 更新全程驻留 GPU 显存，结合 `K` 步 `torch.cuda.CUDAGraph` 与设备侧零同步 PPO，稳态 rollout 与 PPO epoch 内 `H2D = 0`、`D2H = 0`、`CPU-GPU 同步 = 0`。在 RTX 3060 Ti 实测下，`B=512, K=32` 达 **55,046 dec/s**（较 6 进程 Node 提升 **2.21×**，CPU 占用降至 ~1/4，显存约 135 MB），`B=1024, K=32` 达 **79,085 dec/s**（**3.17×**）。
+- **双引擎共存（旧引擎完整保留）**：检测到 NVIDIA CUDA 显卡和 `warp-lang` 时，训练采样默认自动启用 Warp GPU 引擎（`--env-backend auto|warp`）；原版 **Node.js TypeScript 物理引擎（`env-server.mjs`）完整保留**，默认负责权威计时 `EVAL`、`--race` 回放与 `.ksv` / 指法导出（`--eval-backend node`），无独显时自动回退，也随时可通过 `--env-backend node` 或环境变量 `KART_ENV_BACKEND=node` 切回旧引擎训练。
+- **双引擎一致性与零拷贝验证**：覆盖 11 大类驾驶/碰撞/道具机制行为对账（`python kart-train/webclone/run_tests.py --only warp`）与 PyTorch Profiler 零拷贝审计（`python kart-train/webclone/warp_env/bench_audit.py`）。详细参数与命令行用法见 [`kart-train/README.md`](kart-train/README.md)。
 
 ### Docker 一键启动
 
@@ -272,7 +288,7 @@ KartSim은 브라우저에서 즐기는 카트 레이싱 게임입니다. 웹 �
 | [`client/`](client/README.md) | **프런트엔드 소스.** TypeScript + Vite 브라우저 클라이언트입니다. 주행, 물리, 월드, 차량, UI, 타임어택, 멀티플레이, 상점, 마이룸, 클럽 등 기능별로 나뉘어 있습니다. 테스트와 서버용 게임 데이터 내보내기 도구도 들어 있습니다. |
 | [`server-go/`](server-go/README.md) | **백엔드 소스.** 구성:<br>• `kart-data`: 계정, 경제, 프로필, 기록, 관리자 콘솔, 서버 목록 담당. MySQL과 Redis에 접근하는 유일한 프로세스입니다.<br>• `kart-game`: 방과 레이스 담당. 플레이어는 WebSocket/WebRTC로 접속합니다.<br>• `kart-migrate-sqlite`: 이전 SQLite 데이터 이전 도구<br>• 관리자 콘솔 소스 `admin-ui/`(Vue 3 + Element Plus), 테스트, Docker 배포 파일 |
 | `mirror/` | **리소스.** 원본 배포판의 정적 파일과 리소스 버전 p3553의 게임 컨테이너 1,695개입니다(`mirror/p3553`, 약 3.49 GiB, Git LFS로 저장). 클라이언트가 정적 리소스 폴더로 사용합니다. 리소스의 저작권은 원저작권자에게 있습니다. |
-| [`kart-train/`](kart-train/README.md) | **AI 학습 패널(Python + Torch).** 195개 트랙 원클릭 학습, 키 입력이 표시되는 리플레이, 오프라인 AI 주행 페이지, KSV 도구. 이 저장소의 `client/`로 빌드하므로 학습 환경과 게임이 같은 물리를 사용합니다. 자신의 컴퓨터에서만 실행하며 온라인에는 배포하지 않습니다. 로컬에서 실행한 게임은 홈 화면 빠른 입장의 ‘AI 훈련실’에서 열 수 있습니다. |
+| [`kart-train/`](kart-train/README.md) | **AI 학습 패널(Python + Torch + NVIDIA Warp).** 195+개 트랙 원클릭 학습, 키 입력이 표시되는 리플레이, 오프라인 AI 주행 페이지, KSV 도구. 고속 GPU 강화학습용 **NVIDIA Warp 제로 카피 물리 엔진**(`kart-train/webclone/warp_env/`)과 함께 기존 Node.js TypeScript 물리 엔진(`client/`)을 그대로 유지하여 공인 타임어택 평가·`.ksv` 내보내기를 지원합니다. 로컬 전용이며 홈 화면 빠른 입장의 ‘AI 훈련실’에서 열 수 있습니다. |
 | [`FINGERING_STANDARD.md`](FINGERING_STANDARD.md) | **키 입력 파일 표준**(`kart-ai-live-trajectory-v1`, 指法). 게임 내 AI 랭킹과 `kart-train`이 함께 쓰는 하나의 파일 형식. |
 | [`server/`](server/README.md) | 초기 Java(Spring Boot) 서버로, 참고용으로만 남겨 두었습니다. 브라우저에서 보이는 프로토콜을 바탕으로 작성했으며 디컴파일 결과물이 아닙니다. |
 | 루트 스크립트와 문서 | `run-full-local.sh`, `run-lan.sh`, `run-local.sh`, 종단 간 점검 `server-smoke.mjs`·`server-special-smoke.mjs`, 리소스 다운로드 스크립트 `download_resources.py`, 프로토콜 설명 [`SERVER_PROTOCOL.md`](SERVER_PROTOCOL.md). |

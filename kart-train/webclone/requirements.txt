@@ -3,3 +3,4 @@
 # Besides these: Node.js 22 or newer (developed with 24) and git, see setup_env.py.
 numpy>=1.26
 torch>=2.2
+warp-lang>=1.20.0
