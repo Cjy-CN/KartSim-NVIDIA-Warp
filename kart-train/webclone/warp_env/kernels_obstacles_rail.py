@@ -1889,7 +1889,7 @@ def _apply_wall_ang_inline(
     fc = k_dot(normal, fwd[e])
     rc = k_dot(normal, right[e])
     hi = wp.abs(k_dot(normal, vel[e]) * 0.5)
-    isc = wp.min(50.0, wp.max(1.0, hi))
+    isc = wp.min(30.0, wp.max(1.0, hi))  # CN client cap (0x3ee26f5)
     yaw = float(0.0)
     if wp.abs(fc * 0.800000011920929) <= wp.abs(rc):
         yaw = (fc * (1.0 if rc <= 0.0 else -1.0)) * isc

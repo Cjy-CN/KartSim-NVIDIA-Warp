@@ -675,7 +675,8 @@ def s2_pre_collision_dynamics_kernel(
                         num[N_TIRE_ENVELOPE, e] = 0.0
                         num[N_TIRE_ENVELOPE_RATE, e] = 0.0
                         fg = 0.0
-                        rg = (((-gf) * tuning.front_grip_factor) * (steer * max_sr)) * tuning.drift_trig_factor
+                        # CN client product order (client/src/driving/steering-tires.ts, 0x3ed4a22-0x3ed4ab7)
+                        rg = ((-gf) * tuning.front_grip_factor) * (tuning.drift_trig_factor * (steer * max_sr))
                         if moto != 0:
                             rg = rg * 1.0800000429153442
                         ttim = num[N_TRIGGER_TIMER, e]

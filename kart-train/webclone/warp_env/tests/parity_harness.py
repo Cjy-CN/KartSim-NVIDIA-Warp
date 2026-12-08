@@ -470,26 +470,28 @@ def _get_warp_scene(sc: dict[str, Any], parity: str = "fast"):
             dual_boost=key[10],
         )
     assets = _ASSET_CACHE[key]
-    skey = (key, parity)
+    dev = "cuda:0" if wp.is_cuda_available() else "cpu"
+    skey = (key, parity, dev)
     if skey not in _SCENE_CACHE:
-        scene = WarpScene(assets, device="cuda:0", parity_mode=parity)
-        route = RouteGpuData(assets, device="cuda:0")
+        scene = WarpScene(assets, device=dev, parity_mode=parity)
+        route = RouteGpuData(assets, device=dev)
         _SCENE_CACHE[skey] = (scene, route)
     return assets, _SCENE_CACHE[skey][0], _SCENE_CACHE[skey][1]
 
 
 def run_warp_scenario(sc: dict[str, Any], parity: str = "fast") -> dict[str, Any]:
-    """Execute one scenario on GPU Warp matching `behavioral-oracle.ts`."""
+    """Execute one scenario on GPU/CPU Warp matching `behavioral-oracle.ts`."""
     wp.init()
+    dev = "cuda:0" if wp.is_cuda_available() else "cpu"
     assets, scene, route = _get_warp_scene(sc, parity=parity)
 
     if sc["mode"] == "physics":
-        sim = WarpSimState(1, scene, route, assets, device="cuda:0")
+        sim = WarpSimState(1, scene, route, assets, device=dev)
         if sim.n_anim > 0:
             prepare_obstacle_templates(sim, tick_ms=16)
         lidar = WarpRayGridLidar(scene)
         rl = WarpRlState(sim, {"repeat": 1, "max_steps": 10000, "official_prob": 1.0, "laps": int(sc.get("laps", 2))})
-        obs_wp = wp.zeros((1, 82), dtype=wp.float32, device="cuda:0")
+        obs_wp = wp.zeros((1, 82), dtype=wp.float32, device=dev)
 
         if sc.get("startType") == "practice":
             launch_rl_auto_reset(rl, lidar, obs_wp, force_mode=3)
@@ -512,7 +514,7 @@ def run_warp_scenario(sc: dict[str, Any], parity: str = "fast") -> dict[str, Any
         record_every = max(1, int(sc.get("recordEvery", 1)))
         rec_obs = bool(sc.get("recordObstacles", False))
         frames = [_snap_warp_physics(sim, 0, rec_obs)]
-        keys_wp = wp.zeros(1, dtype=wp.int32, device="cuda:0")
+        keys_wp = wp.zeros(1, dtype=wp.int32, device=dev)
         keys_list: list[int] = sc.get("keys", [])
         for i, mask in enumerate(keys_list):
             _set_wp_scalar(keys_wp, 0, int(mask))
@@ -565,6 +567,7 @@ def run_warp_scenario(sc: dict[str, Any], parity: str = "fast") -> dict[str, Any
             ksv_route_reward=float(opts.get("ksvRouteReward", 0.0)),
             virtual_wall_file=str(sc.get("virtualWalls", "")),
             parity=parity,
+            device=dev,
             assets=assets,
         )
         if sc.get("startType") == "practice" and sc.get("pose"):
@@ -577,7 +580,8 @@ def run_warp_scenario(sc: dict[str, Any], parity: str = "fast") -> dict[str, Any
             if sc.get("initialOverrides"):
                 apply_warp_overrides(env.sim, env.rl, sc.get("initialOverrides"))
                 _reanchor_rl_after_overrides(env)
-            torch.cuda.synchronize()
+            if env.torch_device.type == "cuda":
+                torch.cuda.synchronize()
 
         obs0 = env.obs_t[0].cpu().numpy().tolist()
         steps_out = []

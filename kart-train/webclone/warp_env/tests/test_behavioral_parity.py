@@ -87,8 +87,6 @@ class TestBehavioralParity(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        if not torch.cuda.is_available():
-            raise unittest.SkipTest("CUDA not available")
         wp.init()
 
         # Locate real special-terrain poses
@@ -159,6 +157,22 @@ class TestBehavioralParity(unittest.TestCase):
             "track": "village_R01",
             "startType": "official",
             "keys": [K_NONE] * 8 + [K_UP] * 40,  # 8*16 = 128ms > 100ms -> no start boost!
+        })
+        cls._add({
+            "id": "cat1_start_boost_keys_tick6_keep",
+            "mode": "physics",
+            "track": "village_R01",
+            "dualBoost": "keys",
+            "startType": "official",
+            "keys": [K_UP] * 6 + [K_NONE],  # AI ranking stamps tick 6 at 96ms <= 100ms -> keeps physicsState=1
+        })
+        cls._add({
+            "id": "cat1_start_boost_auto_tick6_cancel",
+            "mode": "physics",
+            "track": "village_R01",
+            "dualBoost": "auto",
+            "startType": "official",
+            "keys": [K_UP] * 6 + [K_NONE],  # Page/training stamps tick 6 at 112ms > 100ms -> cancels physicsState=0
         })
 
         # ---- Category 2: Longitudinal dynamics, real CSV kart (1636), kartBuild & speed tier ----
@@ -490,6 +504,10 @@ class TestBehavioralParity(unittest.TestCase):
         self.assertIn(1, [f["physicsState"] for f in w1["frames"]], "Expected startRaceBooster (physicsState=1)")
         n2, w2, _ = self._run_and_assert_physics("cat1_start_boost_late", pos_tol=2e-3, vel_tol=5e-3, kmh_tol=0.05)
         self.assertNotIn(1, [f["physicsState"] for f in w2["frames"]], "Late throttle must NOT trigger startRaceBooster")
+        _, w3, _ = self._run_and_assert_physics("cat1_start_boost_keys_tick6_keep", pos_tol=2e-3, vel_tol=5e-3, kmh_tol=0.05)
+        self.assertEqual(w3["frames"][-1]["physicsState"], 1, "AI ranking keys rule must keep start boost on tick 6 release")
+        _, w4, _ = self._run_and_assert_physics("cat1_start_boost_auto_tick6_cancel", pos_tol=2e-3, vel_tol=5e-3, kmh_tol=0.05)
+        self.assertEqual(w4["frames"][-1]["physicsState"], 0, "Auto rule must cancel start boost on tick 6 release")
 
     # ---- Category 2 ----
     def test_cat2_longitudinal_karts_build_and_speed_tier(self) -> None:

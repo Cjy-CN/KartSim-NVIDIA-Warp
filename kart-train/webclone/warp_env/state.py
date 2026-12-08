@@ -292,6 +292,7 @@ class VehicleTuning:
     dual_boost_auto: int
     dual_boost_auto_arm: int
     dual_boost_assist: int
+    dual_boost_ranking_clock: int
     grip_race_mode: int
     speed_slot_count: int
 
@@ -399,6 +400,7 @@ def build_vehicle_tuning(assets: WarpTrackAssets) -> VehicleTuning:
     vt.dual_boost_auto = 1 if veh.get("dualBoostAuto", True) else 0
     vt.dual_boost_auto_arm = 1 if veh.get("dualBoostAutoArm", True) else 0
     vt.dual_boost_assist = 1 if meta.get("dualBoost") == "assist" else 0
+    vt.dual_boost_ranking_clock = 0 if meta.get("dualBoost", "auto") == "auto" else 1
     vt.grip_race_mode = 1 if int(meta.get("speedGrade", 7)) == 4 else 0
     vt.speed_slot_count = max(1, min(4, int(veh.get("speedSlotCount", 2))))
     return vt

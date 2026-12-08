@@ -481,7 +481,8 @@ def k0_frame_begin_kernel(
                 i32[I_PHYSICS_STATE, e] = 0
                 i32[I_STATE_REM_MS, e] = 0
                 boost_time[e] = 0.0
-        if wp.abs(now - sat) <= 100:
+        cmd_time = (now - tick_ms) if (tuning.dual_boost_ranking_clock != 0 and now > sat) else now
+        if wp.abs(cmd_time - sat) <= 100:
             _start_race_booster(e, tuning, i32, boost_time)
 
     # (b) DOWN (Reverse)
