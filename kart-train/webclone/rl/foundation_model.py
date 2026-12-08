@@ -1078,15 +1078,18 @@ class FoundationActorBlock(nn.Module):
         self.ls_ffn = nn.Parameter(torch.full((d_model,), 0.1))
 
     def forward(self, x: torch.Tensor, z: torch.Tensor, token_valid: torch.Tensor) -> torch.Tensor:
-        g1, b1, g2, b2 = self.film(z).unsqueeze(1).chunk(4, dim=-1)
+        xdt = x.dtype
+        g1, b1, g2, b2 = self.film(z).to(xdt).unsqueeze(1).chunk(4, dim=-1)
         valid_3d = token_valid.unsqueeze(-1)
+        ls_a = self.ls_attn.to(xdt)
+        ls_f = self.ls_ffn.to(xdt)
 
-        h1 = (1.0 + g1) * self.norm1(x) + b1
-        x = x + self.ls_attn * self.attn(h1, token_valid)
+        h1 = ((1.0 + g1) * self.norm1(x) + b1).to(xdt)
+        x = x + ls_a * self.attn(h1, token_valid).to(xdt)
         x = torch.where(valid_3d, x, torch.zeros_like(x))
 
-        h2 = (1.0 + g2) * self.norm2(x) + b2
-        x = x + self.ls_ffn * self.ffn(h2)
+        h2 = ((1.0 + g2) * self.norm2(x) + b2).to(xdt)
+        x = x + ls_f * self.ffn(h2).to(xdt)
         x = torch.where(valid_3d, x, torch.zeros_like(x))
         return x
 
@@ -1180,22 +1183,26 @@ class FoundationActor(nn.Module):
         veh_clean = torch.where(veh_pres.unsqueeze(-1), fobs.veh_phys.float(), torch.zeros_like(fobs.veh_phys, dtype=torch.float32))
         veh_normed = veh_normalizer(veh_clean)
         z_enc = self.physics_encoder(veh_normed)
-        z_missing = self.unknown_z.unsqueeze(0).expand(B, self.z_dim)
+        tdtype = z_enc.dtype
+        slots = self.slots.to(tdtype)
+        source = self.source.to(tdtype)
+        z_missing = self.unknown_z.to(tdtype).unsqueeze(0).expand(B, self.z_dim)
         z_vehicle = torch.where(veh_pres.unsqueeze(-1), z_enc, z_missing)
 
         src_idx = fobs.obs_source.clamp(0, 1).long()
         cls_valid = torch.ones((B, 1), dtype=torch.bool, device=device)
-        cls_tok = (self.slots[0].unsqueeze(0) + self.source[src_idx] + self.cls_vehicle(z_vehicle)).unsqueeze(1)  # [B, 1, d]
+        cls_tok = (slots[0].unsqueeze(0) + source[src_idx] + self.cls_vehicle(z_vehicle).to(tdtype)).unsqueeze(1)  # [B, 1, d]
 
         # 1..24. Dual-Layer BEV `[B, 2, 32, 24, 13]` -> `[B, 24, d]`
         bev_valid = compute_bev_patch_valid(fobs.bev) if fobs.bev_valid is None else fobs.bev_valid.bool()
         bev_any_valid = bev_valid.any(dim=-1)  # [B]
         # Clean unknown BEV cells using `query_known` (channel 27) AND zero whole sample if all 24 patches are disabled
         q_known_cell = (fobs.bev[:, :, BEV_CH_QUERY_KNOWN : BEV_CH_QUERY_KNOWN + 1, :, :] > 0.5) & bev_any_valid[:, None, None, None, None]
-        bev_clean = torch.where(q_known_cell, fobs.bev.float(), torch.zeros_like(fobs.bev, dtype=torch.float32))
+        bev_in = fobs.bev.to(tdtype)
+        bev_clean = torch.where(q_known_cell, bev_in, torch.zeros_like(bev_in))
         bev_merged = bev_clean.reshape(B, FOUNDATION_BEV_LAYERS * FOUNDATION_BEV_CHANNELS, FOUNDATION_BEV_H, FOUNDATION_BEV_W)
-        bev_feat = self.bev(bev_merged).flatten(2).transpose(1, 2)  # [B, 24, d] (6 longitudinal x 4 lateral)
-        bev_tok = torch.where(bev_valid.unsqueeze(-1), bev_feat + self.slots[1:25].unsqueeze(0), torch.zeros_like(bev_feat))
+        bev_feat = self.bev(bev_merged).flatten(2).transpose(1, 2).to(tdtype)  # [B, 24, d] (6 longitudinal x 4 lateral)
+        bev_tok = torch.where(bev_valid.unsqueeze(-1), bev_feat + slots[1:25].unsqueeze(0), torch.zeros_like(bev_feat))
 
         # 25. Instantaneous `foot` `[B, 187]` -> `[B, 1, d]` + pre-slot skip connection `foot_raw [B, d]`
         foot_valid = torch.ones((B,), dtype=torch.bool, device=device) if fobs.foot_valid is None else fobs.foot_valid.bool()
@@ -1212,8 +1219,9 @@ class FoundationActor(nn.Module):
             fork_k.float(),
         ], dim=-1)
         foot_clean = torch.where(foot_valid.unsqueeze(-1), foot_parts, torch.zeros_like(foot_parts))
-        foot_raw = torch.where(foot_valid.unsqueeze(-1), self.foot(foot_clean), torch.zeros((B, self.d_model), dtype=torch.float32, device=device))
-        foot_tok = torch.where(foot_valid[:, None, None], (foot_raw + self.slots[25].unsqueeze(0)).unsqueeze(1), torch.zeros((B, 1, self.d_model), dtype=torch.float32, device=device))
+        foot_proj = self.foot(foot_clean).to(tdtype)
+        foot_raw = torch.where(foot_valid.unsqueeze(-1), foot_proj, torch.zeros_like(foot_proj))
+        foot_tok = torch.where(foot_valid[:, None, None], (foot_raw + slots[25].unsqueeze(0)).unsqueeze(1), torch.zeros((B, 1, self.d_model), dtype=tdtype, device=device))
 
         # 26..41. Main route `[B, 16, 30]`
         mr_valid = fobs.main_route_valid.bool()
@@ -1225,8 +1233,8 @@ class FoundationActor(nn.Module):
             torch.where(mr_fk, fobs.main_route_flags.float(), torch.zeros_like(fobs.main_route_flags, dtype=torch.float32)),
             mr_fk.float(),
         ], dim=-1)
-        mr_proj = self.route(mr_in)
-        mr_tok = torch.where(mr_valid.unsqueeze(-1), mr_proj + self.slots[26:42].unsqueeze(0), torch.zeros_like(mr_proj))
+        mr_proj = self.route(mr_in).to(tdtype)
+        mr_tok = torch.where(mr_valid.unsqueeze(-1), mr_proj + slots[26:42].unsqueeze(0), torch.zeros_like(mr_proj))
 
         # 42..53. Alt route `[B, 12, 30]` (shares `self.route` MLP, independent slots & valid mask)
         ar_valid = fobs.alt_route_valid.bool()
@@ -1238,8 +1246,8 @@ class FoundationActor(nn.Module):
             torch.where(ar_fk, fobs.alt_route_flags.float(), torch.zeros_like(fobs.alt_route_flags, dtype=torch.float32)),
             ar_fk.float(),
         ], dim=-1)
-        ar_proj = self.route(ar_in)
-        ar_tok = torch.where(ar_valid.unsqueeze(-1), ar_proj + self.slots[42:54].unsqueeze(0), torch.zeros_like(ar_proj))
+        ar_proj = self.route(ar_in).to(tdtype)
+        ar_tok = torch.where(ar_valid.unsqueeze(-1), ar_proj + slots[42:54].unsqueeze(0), torch.zeros_like(ar_proj))
 
         # 54..59. Dynamic obstacles `[B, 6, 20]`
         ob_valid = fobs.obstacles_valid.bool()
@@ -1248,8 +1256,8 @@ class FoundationActor(nn.Module):
             torch.where(ob_k, fobs.obstacles_val.float(), torch.zeros_like(fobs.obstacles_val, dtype=torch.float32)),
             ob_k.float(),
         ], dim=-1)
-        ob_proj = self.obstacle(ob_in)
-        ob_tok = torch.where(ob_valid.unsqueeze(-1), ob_proj + self.slots[54:60].unsqueeze(0), torch.zeros_like(ob_proj))
+        ob_proj = self.obstacle(ob_in).to(tdtype)
+        ob_tok = torch.where(ob_valid.unsqueeze(-1), ob_proj + slots[54:60].unsqueeze(0), torch.zeros_like(ob_proj))
 
         # 60..63. Causal 32-frame history `[B, 32, 129]` -> `[B, 4, d]`
         hist_tok_valid = (
@@ -1262,8 +1270,8 @@ class FoundationActor(nn.Module):
         hv_frame = fobs.history_valid_frame.bool() & hist_any[:, None]
         h_val_clean = torch.where(hk, fobs.history_val.float(), torch.zeros_like(fobs.history_val, dtype=torch.float32))
         hist_in = torch.cat([h_val_clean, hk.float(), hv_frame.unsqueeze(-1).float()], dim=-1)  # [B, 32, 129]
-        hist_proj = self.hist(hist_in)  # [B, 4, d]
-        hist_tok = torch.where(hist_tok_valid.unsqueeze(-1), hist_proj + self.slots[60:64].unsqueeze(0), torch.zeros_like(hist_proj))
+        hist_proj = self.hist(hist_in).to(tdtype)  # [B, 4, d]
+        hist_tok = torch.where(hist_tok_valid.unsqueeze(-1), hist_proj + slots[60:64].unsqueeze(0), torch.zeros_like(hist_proj))
 
         tokens = torch.cat([cls_tok, bev_tok, foot_tok, mr_tok, ar_tok, ob_tok, hist_tok], dim=1)  # [B, 64, d]
         token_valid = torch.cat([
@@ -1288,8 +1296,9 @@ class FoundationActor(nn.Module):
         for blk in self.blocks:
             x = blk(x, z_vehicle, token_valid)
         cls_out = x[:, 0, :]
-        readout = self.out_norm(cls_out + foot_raw)
-        return self.action_head(readout)
+        with torch.amp.autocast(x.device.type, enabled=False):
+            readout = self.out_norm((cls_out + foot_raw).float())
+            return F.linear(readout, self.action_head.weight.float(), self.action_head.bias.float())
 
 
 class FoundationCriticBlock(nn.Module):
@@ -1303,9 +1312,10 @@ class FoundationCriticBlock(nn.Module):
         self.ls = nn.Parameter(torch.full((c_dim,), 0.1))
 
     def forward(self, x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
-        gamma, beta = self.film(z).chunk(2, dim=-1)
-        h = (1.0 + gamma) * self.norm(x) + beta
-        return x + self.ls * self.ffn(h)
+        xdt = x.dtype
+        gamma, beta = self.film(z).to(xdt).chunk(2, dim=-1)
+        h = ((1.0 + gamma) * self.norm(x) + beta).to(xdt)
+        return x + self.ls.to(xdt) * self.ffn(h).to(xdt)
 
 
 class FoundationCritic(nn.Module):
@@ -1382,7 +1392,8 @@ class FoundationCritic(nn.Module):
     ) -> torch.Tensor:
         """Compute normalized value prediction `[B, 2]` in FP32."""
         B = tokens_pre_fusion.shape[0]
-        q_base = self.queries.unsqueeze(0).expand(B, self.num_queries, self.pool_dim)  # [B, 8, 256]
+        tdt = tokens_pre_fusion.dtype
+        q_base = self.queries.to(tdt).unsqueeze(0).expand(B, self.num_queries, self.pool_dim)  # [B, 8, 256]
 
         q = self.q_proj(q_base).view(B, self.num_queries, self.pool_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(tokens_pre_fusion).view(B, FOUNDATION_TOKENS, self.pool_heads, self.head_dim).transpose(1, 2)
@@ -1394,7 +1405,7 @@ class FoundationCritic(nn.Module):
             dropout_p=0.0,
             is_causal=False,
         )
-        u = q_base + self.o_proj(attn_out.transpose(1, 2).contiguous().view(B, self.num_queries, self.pool_dim))  # [B, 8, 256]
+        u = q_base + self.o_proj(attn_out.transpose(1, 2).contiguous().view(B, self.num_queries, self.pool_dim)).to(tdt)  # [B, 8, 256]
 
         # Shared score -> FP32 softmax pooling across 8 queries -> sequence length becomes 1!
         weights = torch.softmax(self.score(u).float(), dim=1).to(u.dtype)  # [B, 8, 1]
@@ -1402,8 +1413,9 @@ class FoundationCritic(nn.Module):
         h = self.in_proj(pooled)                                           # [B, c]
         for blk in self.blocks:
             h = blk(h, z_vehicle)
-        h_out = self.out_norm(h).float()
-        return F.linear(h_out, self.head.weight.float(), self.head.bias.float())
+        with torch.amp.autocast(h.device.type, enabled=False):
+            h_out = self.out_norm(h.float())
+            return F.linear(h_out, self.head.weight.float(), self.head.bias.float())
 
     def unnormalize(self, v_norm: torch.Tensor) -> torch.Tensor:
         sigma = self.popart_sigma.to(device=v_norm.device, dtype=torch.float32)

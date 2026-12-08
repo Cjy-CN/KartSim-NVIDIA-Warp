@@ -256,9 +256,11 @@ def _tracks_for_preset(preset: str, trainable: dict[str, dict]) -> list[str]:
     if preset == "all_speed":
         speed = [
             tid for tid, row in sorted(trainable.items())
-            if newmap.KINDS.get(row.get("gameType"), row.get("gameType", "")) == "竞速"
-            or str(row.get("gameType") or "").lower() in ("speed", "r", "0")
-            or "_r" in tid.lower()
+            if not row.get("virtual")
+            and (
+                newmap.KINDS.get(row.get("gameType"), row.get("gameType", "")) == "竞速"
+                or str(row.get("gameType") or "").lower() in ("speed", "r", "0")
+            )
         ]
         return speed or sorted(trainable.keys())
     if preset == "all_trainable":
