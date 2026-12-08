@@ -492,6 +492,124 @@ class ModelStoreAndLoraTests(unittest.TestCase):
             merged_payload = torch.load(merged_f, map_location="cpu", weights_only=False)
             self.assertEqual(merged_payload.get("obs_schema"), "foundation_obs_v1")
 
+    def test_async_cpu_benchmark_runner_zero_gpu_and_snapshot_promotion(self):
+        import argparse
+        import train_unified
+        import train_xun_speed_foundation
+
+        with tempfile.TemporaryDirectory(prefix="kart-async-eval-") as td:
+            root = Path(td)
+            wdir = root / "xun_test"
+            odir = wdir / "output"
+            odir.mkdir(parents=True)
+            metrics_path = odir / "metrics.jsonl"
+
+            pol = model_registry.build_policy("foundation_base")
+            pol.obs_schema = "foundation_obs_v1"
+            # Tag r125 checkpoint with a distinct marker in state so we can verify best.pt came from r125 snapshot
+            last_pt = wdir / "last.pt"
+            torch.save(
+                {
+                    "policy": pol.state_dict(),
+                    "arch": "foundation_base",
+                    "foundation_version": 1,
+                    "obs_schema": "foundation_obs_v1",
+                    "heads": [4, 3, 2, 2, 2],
+                    "args": {"repeat": 2, "window": 32},
+                    "state": {"rounds": 125, "steps": 81590000, "snapshot_marker": "exact_r125"},
+                },
+                last_pt,
+            )
+
+            # Test shard worker directly with mocked _eval_one_target AND verify AsyncCpuBenchmarkRunner harvest
+            val_suite = [
+                {"quadrant": "Q00_stock_nopet", "track": "pirate_R01", "kart": 1587, "build": "", "pet": 0},
+                {"quadrant": "Q11_tuned_pet", "track": "village_R01", "kart": 1574, "build": "e30", "pet": 66},
+            ]
+            job_f = odir / "test_job.json"
+            out_f = odir / "test_out.json"
+            job_f.write_text(
+                json.dumps({
+                    "ckpt_path": str(last_pt),
+                    "out_path": str(out_f),
+                    "arch": "foundation_base",
+                    "heads": [4, 3, 2, 2, 2],
+                    "window": 32,
+                    "eval_args": {"repeat": 2, "window": 32, "obs_mode": "native"},
+                    "indexed_targets": [
+                        {"index": 1, "target": val_suite[1]},
+                        {"index": 0, "target": val_suite[0]},
+                    ],
+                    "cpu_threads": 1,
+                    "nice": 5,
+                }),
+                "utf-8",
+            )
+
+            seen_devices: list[str] = []
+
+            def fake_eval(p_obj, s_obj, tgt_obj, dev_obj, ns_obj, **kw):
+                seen_devices.append(str(dev_obj))
+                if tgt_obj["track"] == "pirate_R01":
+                    return ("finished", 188.5, 8071.0, "ok")
+                return ("noProgress", 55.0, 2400.0, "ok")
+
+            with mock.patch.object(train_unified, "_eval_one_target", side_effect=fake_eval):
+                rc = train_xun_speed_foundation._run_async_eval_shard_worker(str(job_f))
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_devices, ["cpu", "cpu"])
+            self.assertTrue(out_f.is_file())
+
+            # Now simulate main trainer advancing to round 127 (overwriting last.pt) BEFORE harvesting round 125
+            runner = train_xun_speed_foundation.AsyncCpuBenchmarkRunner(odir, shards=1, cpu_threads=1, nice_inc=5)
+            snap_ckpt = odir / ".async_eval_r125.pt"
+            train_xun_speed_foundation._hardlink_or_copy_atomic(last_pt, snap_ckpt)
+            torch.save(
+                {
+                    "policy": pol.state_dict(),
+                    "arch": "foundation_base",
+                    "heads": [4, 3, 2, 2, 2],
+                    "state": {"rounds": 127, "steps": 82960000, "snapshot_marker": "later_r127"},
+                },
+                last_pt,
+            )
+
+            class _DoneProc:
+                returncode = 0
+                def poll(self):
+                    return 0
+
+            runner._active = {
+                "eval_round": 125,
+                "eval_steps": 81590000,
+                "eval_hours": 7.5,
+                "quadrant_counts": {"Q00_stock_nopet": 10},
+                "snap_ckpt": snap_ckpt,
+                "out_files": [out_f],
+                "temp_files": [snap_ckpt, job_f, out_f],
+                "procs": [_DoneProc()],
+                "t0": 0.0,
+            }
+            trainer_state = {"rounds": 127, "steps": 82960000, "best": None, "best_finish_rate": 0.0, "farthest_m": 0.0}
+            block = runner.poll_and_harvest(
+                state=trainer_state,
+                weight_dir=wdir,
+                metrics_path=metrics_path,
+                manifest_base={"name": "xun_test", "arch": "foundation_base"},
+            )
+            self.assertIn("VAL_SUMMARY round=125", block)
+            self.assertIn("finish_rate=1/2", block)
+            self.assertEqual(trainer_state["best_finish_rate"], 0.5)
+            self.assertEqual(trainer_state["best"], 188.5)
+            # Verify best.pt was promoted from exact round 125 snapshot (NOT round 127 last.pt!) and temp files were cleaned
+            best_loaded = torch.load(wdir / "best.pt", map_location="cpu", weights_only=False)
+            self.assertEqual(best_loaded["state"]["snapshot_marker"], "exact_r125")
+            self.assertFalse(snap_ckpt.exists())
+            self.assertFalse(out_f.exists())
+            rec = json.loads(metrics_path.read_text("utf-8").strip())
+            self.assertEqual(rec["round"], 125)
+            self.assertEqual([t["track"] for t in rec["targets"]], ["pirate_R01", "village_R01"])
+
 
 if __name__ == "__main__":
     unittest.main()

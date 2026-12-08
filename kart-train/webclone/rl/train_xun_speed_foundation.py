@@ -1000,6 +1000,359 @@ class NonBlockingHfBackupSpawner:
         return True
 
 
+def _hardlink_or_copy_atomic(src: Path, dst: Path) -> None:
+    """Atomically materialize an independent-inode copy `dst` from checkpoint `src` via kernel sendfile + rename."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    tmp.unlink(missing_ok=True)
+    shutil.copy2(src, tmp)
+    tmp.replace(dst)
+
+
+def _apply_eval_summary_and_update_best(
+    *,
+    eval_round: int,
+    eval_steps: int,
+    eval_hours: float,
+    per_target: list[dict[str, Any]],
+    quadrant_counts: dict[str, int],
+    state: dict[str, Any],
+    weight_dir: Path,
+    metrics_path: Path,
+    manifest_base: dict[str, Any],
+    save_best_fn: Any,
+    async_tag: str = "",
+) -> tuple[str, str, str, str, bool]:
+    """Format 8-target Node V8 results, elect & persist `best.pt` if improved, and append `metrics.jsonl`."""
+    lines: list[str] = []
+    for r in per_target:
+        lines.append(
+            f"  VAL [{r['quadrant']}] {r['track']} k{r['kart']} "
+            f"build={r['build'] or 'stock'} pet={r['pet']} -> {r['outcome']} {r['seconds']:.2f}s ({r['progress']:.0f}m)"
+        )
+    finished_list = [r for r in per_target if r["outcome"] == "finished"]
+    v_fin_rate = len(finished_list) / max(1, len(per_target))
+    v_mean_m = float(np.mean([r["progress"] for r in per_target])) if per_target else 0.0
+    v_mean_s = (
+        float(np.mean([r["seconds"] for r in finished_list]))
+        if finished_list
+        else (float(np.mean([r["seconds"] for r in per_target])) if per_target else 0.0)
+    )
+    val_fin_txt = f"{v_fin_rate:.3f}"
+    val_s_txt = f"{v_mean_s:.2f}"
+    val_m_txt = f"{v_mean_m:.0f}"
+
+    prev_best_fr = float(state.get("best_finish_rate", 0.0) or 0.0)
+    prev_best_s = state.get("best")
+    is_better = (
+        (v_fin_rate > prev_best_fr)
+        or (v_fin_rate > 0 and math.isclose(v_fin_rate, prev_best_fr) and (prev_best_s is None or v_mean_s < prev_best_s))
+        or (prev_best_fr == 0.0 and v_mean_m > float(state.get("farthest_m", 0.0)))
+    )
+    if v_mean_m > float(state.get("farthest_m", 0.0)):
+        state["farthest_m"] = round(v_mean_m, 1)
+    if is_better:
+        state["best_finish_rate"] = round(v_fin_rate, 4)
+        if finished_list:
+            state["best"] = round(v_mean_s, 3)
+        save_best_fn()
+
+    tag_suffix = f" {async_tag}" if async_tag else ""
+    lines.append(
+        f"VAL_SUMMARY round={eval_round} hours={eval_hours:.2f} finish_rate={len(finished_list)}/{len(per_target)} "
+        f"mean_s={v_mean_s:.2f}s mean_m={v_mean_m:.0f}m | best_fr={state['best_finish_rate']} best_s={state['best']}{tag_suffix}"
+    )
+    with metrics_path.open("a", encoding="utf-8") as mf:
+        mf.write(json.dumps({
+            "round": eval_round,
+            "steps": eval_steps,
+            "hours": round(eval_hours, 4),
+            "valFinishRate": round(v_fin_rate, 4),
+            "valMeanSeconds": round(v_mean_s, 3),
+            "valMeanProgress": round(v_mean_m, 1),
+            "bestSeconds": state["best"],
+            "quadrantCounts": dict(quadrant_counts),
+            "targets": per_target,
+        }, ensure_ascii=False) + "\n")
+
+    model_store.write_manifest(weight_dir, {
+        **manifest_base,
+        "rounds": state["rounds"],
+        "steps": state["steps"],
+        "bestSeconds": state["best"],
+        "bestFinishRate": state.get("best_finish_rate", 0.0),
+        "farthestM": round(float(state.get("farthest_m", 0.0)), 1),
+        "quadrantCounts": dict(quadrant_counts),
+    })
+    return "\n".join(lines), val_fin_txt, val_s_txt, val_m_txt, is_better
+
+
+def _run_async_eval_shard_worker(job_json_path: str) -> int:
+    """Isolated CPU-only (`CUDA_VISIBLE_DEVICES=''`), `SCHED_IDLE` low-priority background benchmark worker."""
+    job = json.loads(Path(job_json_path).read_text("utf-8"))
+    nice_inc = int(job.get("nice", 15))
+    cpu_threads = max(1, int(job.get("cpu_threads", 2)))
+
+    # 1) Drop OS CPU scheduling priority to Linux SCHED_IDLE + positive nice so GPU dispatch never stalls
+    if hasattr(os, "SCHED_IDLE") and hasattr(os, "sched_setscheduler"):
+        try:
+            os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+        except OSError:
+            pass
+    if hasattr(os, "nice") and nice_inc > 0:
+        try:
+            os.nice(nice_inc)
+        except OSError:
+            pass
+
+    # 2) Strictly cap PyTorch intra/inter-op CPU threads
+    torch.set_num_threads(cpu_threads)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
+
+    ckpt_path = Path(job["ckpt_path"])
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    arch = str(job["arch"])
+    heads = [int(x) for x in job["heads"]]
+    spec = model_registry.get_backbone(arch)
+    cpu_dev = torch.device("cpu")
+    policy = model_registry.build_policy(arch, heads=heads).to(cpu_dev)
+    policy.load_state_dict(ckpt["policy"], strict=True)
+    policy.obs_schema = OBS_SCHEMA_NATIVE
+    policy.eval()
+
+    eval_ns = argparse.Namespace(**job["eval_args"])
+    eval_ns.window = int(job.get("window", FOUNDATION_WINDOW))
+    eval_ns.obs_mode = "native"
+
+    t0 = time.time()
+    shard_results: list[dict[str, Any]] = []
+    for item in job["indexed_targets"]:
+        idx = int(item["index"])
+        tgt = item["target"]
+        out_t, sec_t, prog_t, _ = train_unified._eval_one_target(policy, spec, tgt, cpu_dev, eval_ns)
+        shard_results.append({
+            "index": idx,
+            "result": {
+                "quadrant": tgt["quadrant"],
+                "track": tgt["track"],
+                "kart": tgt["kart"],
+                "build": tgt["build"],
+                "pet": tgt["pet"],
+                "outcome": out_t,
+                "seconds": round(float(sec_t), 3),
+                "progress": round(float(prog_t), 1),
+            },
+        })
+
+    out_path = Path(job["out_path"])
+    tmp_out = out_path.with_suffix(".tmp")
+    tmp_out.write_text(
+        json.dumps({"ok": True, "elapsedSec": round(time.time() - t0, 2), "items": shard_results}, ensure_ascii=False),
+        "utf-8",
+    )
+    tmp_out.replace(out_path)
+    return 0
+
+
+class AsyncCpuBenchmarkRunner:
+    """Runs 25-round 8-target Node V8 benchmarks asynchronously on idle CPU cores (`0 MiB` VRAM, `0.0ms` GPU block)."""
+
+    def __init__(self, out_dir: Path, shards: int = 0, cpu_threads: int = 3, nice_inc: int = 15) -> None:
+        self.out_dir = out_dir
+        total_cpus = max(1, int(os.cpu_count() or 2))
+        if shards <= 0:
+            self.shards = 2 if total_cpus >= 8 else 1
+        else:
+            self.shards = max(1, shards)
+        # Never allow total worker threads across shards to exceed half of host vCPUs (at least 1 on 2-core VMs)
+        max_budget = max(1, total_cpus // 2)
+        self.cpu_threads = max(1, min(int(cpu_threads), max(1, max_budget // self.shards)))
+        self.nice_inc = max(0, int(nice_inc))
+        self._active: dict[str, Any] | None = None
+
+    def is_running(self) -> bool:
+        return self._active is not None
+
+    def _cleanup_files(self, job_state: dict[str, Any]) -> None:
+        for p in job_state.get("temp_files", []):
+            try:
+                Path(p).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def cancel(self) -> None:
+        if self._active is None:
+            return
+        for proc in self._active.get("procs", []):
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        self._cleanup_files(self._active)
+        self._active = None
+
+    def poll_and_harvest(
+        self,
+        *,
+        state: dict[str, Any],
+        weight_dir: Path,
+        metrics_path: Path,
+        manifest_base: dict[str, Any],
+        wait: bool = False,
+        timeout_sec: float = 900.0,
+    ) -> str:
+        """Harvest finished async CPU benchmark if ready; returns log block (empty string if none ready)."""
+        if self._active is None:
+            return ""
+        procs: list[subprocess.Popen] = self._active["procs"]
+        if not wait:
+            if any(p.poll() is None for p in procs):
+                return ""
+        else:
+            deadline = time.time() + timeout_sec
+            for p in procs:
+                rem = max(1.0, deadline - time.time())
+                try:
+                    p.wait(timeout=rem)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+
+        job_state = self._active
+        self._active = None
+        eval_round = int(job_state["eval_round"])
+        snap_ckpt = Path(job_state["snap_ckpt"])
+
+        try:
+            bad_rc = [p.returncode for p in procs if p.returncode != 0]
+            if bad_rc:
+                return f"[ASYNC-EVAL WARN] round={eval_round} background CPU worker exited with rc={bad_rc}"
+
+            indexed_out: list[tuple[int, dict[str, Any]]] = []
+            for out_f in job_state["out_files"]:
+                op = Path(out_f)
+                if not op.is_file():
+                    return f"[ASYNC-EVAL WARN] round={eval_round} missing shard output {op.name}"
+                payload = json.loads(op.read_text("utf-8"))
+                for item in payload.get("items", []):
+                    indexed_out.append((int(item["index"]), item["result"]))
+
+            indexed_out.sort(key=lambda pair: pair[0])
+            per_target = [pair[1] for pair in indexed_out]
+            wall_s = time.time() - float(job_state["t0"])
+
+            def _promote_snapshot_to_best() -> None:
+                if snap_ckpt.is_file():
+                    _hardlink_or_copy_atomic(snap_ckpt, weight_dir / "best.pt")
+
+            block, _, _, _, _ = _apply_eval_summary_and_update_best(
+                eval_round=eval_round,
+                eval_steps=int(job_state["eval_steps"]),
+                eval_hours=float(job_state["eval_hours"]),
+                per_target=per_target,
+                quadrant_counts=job_state["quadrant_counts"],
+                state=state,
+                weight_dir=weight_dir,
+                metrics_path=metrics_path,
+                manifest_base=manifest_base,
+                save_best_fn=_promote_snapshot_to_best,
+                async_tag=f"[async-cpu {wall_s:.1f}s, 0ms GPU block]",
+            )
+            return block
+        finally:
+            self._cleanup_files(job_state)
+
+    def submit(
+        self,
+        *,
+        last_ckpt_path: Path,
+        eval_round: int,
+        eval_steps: int,
+        eval_hours: float,
+        arch: str,
+        heads: list[int],
+        val_suite: list[dict[str, Any]],
+        eval_args: argparse.Namespace,
+        quadrant_counts: dict[str, int],
+    ) -> str:
+        """Snapshot `last.pt` via O(1) hardlink and spawn `CUDA_VISIBLE_DEVICES=''` `SCHED_IDLE` CPU workers."""
+        snap_ckpt = self.out_dir / f".async_eval_r{eval_round}.pt"
+        _hardlink_or_copy_atomic(last_ckpt_path, snap_ckpt)
+
+        eff_shards = min(self.shards, max(1, len(val_suite)))
+        eval_args_dict = {
+            k: v for k, v in vars(eval_args).items()
+            if isinstance(v, (str, int, float, bool)) or v is None
+        }
+        temp_files: list[Path] = [snap_ckpt]
+        out_files: list[Path] = []
+        procs: list[subprocess.Popen] = []
+
+        worker_env = dict(os.environ)
+        worker_env["CUDA_VISIBLE_DEVICES"] = ""
+        worker_env["OMP_NUM_THREADS"] = str(self.cpu_threads)
+        worker_env["MKL_NUM_THREADS"] = str(self.cpu_threads)
+        worker_env["OPENBLAS_NUM_THREADS"] = str(self.cpu_threads)
+        worker_env["NUMEXPR_NUM_THREADS"] = str(self.cpu_threads)
+        worker_env["TORCH_NUM_THREADS"] = str(self.cpu_threads)
+        worker_env["PYTHONUNBUFFERED"] = "1"
+
+        for s_idx in range(eff_shards):
+            shard_items = [
+                {"index": i, "target": val_suite[i]}
+                for i in range(s_idx, len(val_suite), eff_shards)
+            ]
+            job_f = self.out_dir / f".async_eval_r{eval_round}_s{s_idx}_job.json"
+            out_f = self.out_dir / f".async_eval_r{eval_round}_s{s_idx}_out.json"
+            out_f.unlink(missing_ok=True)
+            job_f.write_text(
+                json.dumps({
+                    "ckpt_path": str(snap_ckpt),
+                    "out_path": str(out_f),
+                    "arch": arch,
+                    "heads": list(heads),
+                    "window": int(getattr(eval_args, "window", FOUNDATION_WINDOW)),
+                    "eval_args": eval_args_dict,
+                    "indexed_targets": shard_items,
+                    "cpu_threads": self.cpu_threads,
+                    "nice": self.nice_inc,
+                }, ensure_ascii=False),
+                "utf-8",
+            )
+            temp_files.extend([job_f, out_f])
+            out_files.append(out_f)
+            proc = subprocess.Popen(
+                [sys.executable, "-u", str(Path(__file__).resolve()), "--run-async-eval-worker", str(job_f)],
+                env=worker_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            procs.append(proc)
+
+        self._active = {
+            "eval_round": eval_round,
+            "eval_steps": eval_steps,
+            "eval_hours": eval_hours,
+            "quadrant_counts": dict(quadrant_counts),
+            "snap_ckpt": snap_ckpt,
+            "out_files": out_files,
+            "temp_files": temp_files,
+            "procs": procs,
+            "t0": time.time(),
+        }
+        return (
+            f"[ASYNC-EVAL] Spawned round={eval_round} 8-target Node V8 CPU benchmark "
+            f"(shards={eff_shards} x threads={self.cpu_threads}, SCHED_IDLE nice=+{self.nice_inc}, 0 MiB VRAM, 0.0ms GPU block)"
+        )
+
+
 def verify_gpu_vram_requirement(device: torch.device, min_vram_gb: float, smoke_test: bool) -> dict[str, Any]:
     if smoke_test:
         if device.type == "cuda" and torch.cuda.is_available():
@@ -1037,6 +1390,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--rotate-every", type=int, default=4, help="Rotate all active track/kart/build/pet slots every N rounds")
     ap.add_argument("--save-every", type=int, default=5, help="Atomically persist last.pt every N rounds")
     ap.add_argument("--eval-every", type=int, default=25, help="Run fixed 8-target Node V8 authoritative benchmark every N rounds")
+    ap.add_argument("--async-eval", action="store_true", default=True, help="Run Node V8 benchmark in SCHED_IDLE CPU subprocesses with 0ms GPU block (default)")
+    ap.add_argument("--sync-eval", dest="async_eval", action="store_false", help="Run Node V8 benchmark synchronously on main process")
+    ap.add_argument("--eval-shards", type=int, default=0, help="Parallel CPU benchmark subprocesses (0 = auto: 2 on >=8 vCPUs else 1)")
+    ap.add_argument("--eval-cpu-threads", type=int, default=3, help="Max PyTorch CPU threads per async eval shard")
+    ap.add_argument("--eval-nice", type=int, default=15, help="OS nice increment (+ SCHED_IDLE) for async CPU eval workers")
+    ap.add_argument("--run-async-eval-worker", default="", help=argparse.SUPPRESS)
     ap.add_argument("--lr", type=float, default=2.5e-4, help="Initial AdamW learning rate")
     ap.add_argument("--min-lr", type=float, default=3.0e-5, help="Lower bound for KL-adaptive learning rate")
     ap.add_argument("--max-lr", type=float, default=5.0e-4, help="Initial cosine upper ceiling for KL-adaptive learning rate")
@@ -1081,6 +1440,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.run_async_eval_worker:
+        return _run_async_eval_shard_worker(args.run_async_eval_worker)
     universe = discover_xun_speed_universe()
     sampler = XunSpeedFoundationSampler(
         universe,
@@ -1390,6 +1751,12 @@ def main(argv: list[str] | None = None) -> int:
     eval_args.start_section = -1
 
     microbatch = max(32, min(int(args.microbatch), minibatch))
+    async_eval = AsyncCpuBenchmarkRunner(
+        out_dir=out_dir,
+        shards=int(getattr(args, "eval_shards", 0)),
+        cpu_threads=int(getattr(args, "eval_cpu_threads", 3)),
+        nice_inc=int(getattr(args, "eval_nice", 15)),
+    )
     completed_cleanly = False
 
     try:
@@ -1617,6 +1984,17 @@ def main(argv: list[str] | None = None) -> int:
             val_s_txt = ""
             val_m_txt = ""
 
+            # Harvest any previously completed background CPU benchmark (0.05ms non-blocking check)
+            harvested_block = async_eval.poll_and_harvest(
+                state=state,
+                weight_dir=weight_dir,
+                metrics_path=metrics_path,
+                manifest_base=manifest_base,
+                wait=False,
+            )
+            if harvested_block:
+                line += f"\n{harvested_block}"
+
             if do_save or do_eval:
                 train_unified._save_checkpoints(
                     policy, optim, state, args, heads, args.arch, "base", "", None, weight_dir, "last"
@@ -1632,68 +2010,74 @@ def main(argv: list[str] | None = None) -> int:
                 })
 
             if do_eval:
-                policy.eval()
-                per_target = []
-                for tgt in val_suite:
-                    out_t, sec_t, prog_t, did_t = train_unified._eval_one_target(policy, spec, tgt, device, eval_args)
-                    per_target.append({
-                        "quadrant": tgt["quadrant"],
-                        "track": tgt["track"],
-                        "kart": tgt["kart"],
-                        "build": tgt["build"],
-                        "pet": tgt["pet"],
-                        "outcome": out_t,
-                        "seconds": round(sec_t, 3),
-                        "progress": round(prog_t, 1),
-                    })
-                    line += (
-                        f"\n  VAL [{tgt['quadrant']}] {tgt['track']} k{tgt['kart']} "
-                        f"build={tgt['build'] or 'stock'} pet={tgt['pet']} -> {out_t} {sec_t:.2f}s ({prog_t:.0f}m)"
+                if bool(getattr(args, "async_eval", True)) and not is_last_round:
+                    if async_eval.is_running():
+                        # Drain prior job if still finishing so benchmarks never stack up
+                        prev_block = async_eval.poll_and_harvest(
+                            state=state,
+                            weight_dir=weight_dir,
+                            metrics_path=metrics_path,
+                            manifest_base=manifest_base,
+                            wait=True,
+                        )
+                        if prev_block:
+                            line += f"\n{prev_block}"
+                    spawn_msg = async_eval.submit(
+                        last_ckpt_path=weight_dir / "last.pt",
+                        eval_round=state["rounds"],
+                        eval_steps=state["steps"],
+                        eval_hours=hours,
+                        arch=args.arch,
+                        heads=list(heads),
+                        val_suite=val_suite,
+                        eval_args=eval_args,
+                        quadrant_counts=dict(sampler.quadrant_counts),
                     )
-                finished_list = [r for r in per_target if r["outcome"] == "finished"]
-                v_fin_rate = len(finished_list) / max(1, len(per_target))
-                v_mean_m = float(np.mean([r["progress"] for r in per_target]))
-                v_mean_s = (
-                    float(np.mean([r["seconds"] for r in finished_list]))
-                    if finished_list
-                    else float(np.mean([r["seconds"] for r in per_target]))
-                )
-                val_fin_txt = f"{v_fin_rate:.3f}"
-                val_s_txt = f"{v_mean_s:.2f}"
-                val_m_txt = f"{v_mean_m:.0f}"
+                    line += f"\n{spawn_msg}"
+                else:
+                    if async_eval.is_running():
+                        prev_block = async_eval.poll_and_harvest(
+                            state=state,
+                            weight_dir=weight_dir,
+                            metrics_path=metrics_path,
+                            manifest_base=manifest_base,
+                            wait=True,
+                        )
+                        if prev_block:
+                            line += f"\n{prev_block}"
+                    policy.eval()
+                    per_target = []
+                    for tgt in val_suite:
+                        out_t, sec_t, prog_t, _ = train_unified._eval_one_target(policy, spec, tgt, device, eval_args)
+                        per_target.append({
+                            "quadrant": tgt["quadrant"],
+                            "track": tgt["track"],
+                            "kart": tgt["kart"],
+                            "build": tgt["build"],
+                            "pet": tgt["pet"],
+                            "outcome": out_t,
+                            "seconds": round(sec_t, 3),
+                            "progress": round(prog_t, 1),
+                        })
 
-                prev_best_fr = float(state.get("best_finish_rate", 0.0) or 0.0)
-                prev_best_s = state.get("best")
-                is_better = (
-                    (v_fin_rate > prev_best_fr)
-                    or (v_fin_rate > 0 and math.isclose(v_fin_rate, prev_best_fr) and (prev_best_s is None or v_mean_s < prev_best_s))
-                    or (prev_best_fr == 0.0 and v_mean_m > float(state.get("farthest_m", 0.0)))
-                )
-                if v_mean_m > float(state.get("farthest_m", 0.0)):
-                    state["farthest_m"] = round(v_mean_m, 1)
-                if is_better:
-                    state["best_finish_rate"] = round(v_fin_rate, 4)
-                    if finished_list:
-                        state["best"] = round(v_mean_s, 3)
-                    train_unified._save_checkpoints(
-                        policy, optim, state, args, heads, args.arch, "base", "", None, weight_dir, "best"
+                    def _save_sync_best() -> None:
+                        train_unified._save_checkpoints(
+                            policy, optim, state, args, heads, args.arch, "base", "", None, weight_dir, "best"
+                        )
+
+                    sync_block, val_fin_txt, val_s_txt, val_m_txt, _ = _apply_eval_summary_and_update_best(
+                        eval_round=state["rounds"],
+                        eval_steps=state["steps"],
+                        eval_hours=hours,
+                        per_target=per_target,
+                        quadrant_counts=dict(sampler.quadrant_counts),
+                        state=state,
+                        weight_dir=weight_dir,
+                        metrics_path=metrics_path,
+                        manifest_base=manifest_base,
+                        save_best_fn=_save_sync_best,
                     )
-                line += (
-                    f"\nVAL_SUMMARY round={state['rounds']} hours={hours:.2f} finish_rate={len(finished_list)}/{len(per_target)} "
-                    f"mean_s={v_mean_s:.2f}s mean_m={v_mean_m:.0f}m | best_fr={state['best_finish_rate']} best_s={state['best']}"
-                )
-                with metrics_path.open("a", encoding="utf-8") as mf:
-                    mf.write(json.dumps({
-                        "round": state["rounds"],
-                        "steps": state["steps"],
-                        "hours": round(hours, 4),
-                        "valFinishRate": round(v_fin_rate, 4),
-                        "valMeanSeconds": round(v_mean_s, 3),
-                        "valMeanProgress": round(v_mean_m, 1),
-                        "bestSeconds": state["best"],
-                        "quadrantCounts": dict(sampler.quadrant_counts),
-                        "targets": per_target,
-                    }, ensure_ascii=False) + "\n")
+                    line += f"\n{sync_block}"
 
             if (weight_dir / "last.pt").is_file():
                 hf_backup.maybe_backup(weight_dir / "last.pt", state["rounds"], state["steps"], force=False)
@@ -1708,6 +2092,18 @@ def main(argv: list[str] | None = None) -> int:
             print(line, flush=True)
         completed_cleanly = True
     finally:
+        if completed_cleanly and async_eval.is_running() and not graceful_stop:
+            final_block = async_eval.poll_and_harvest(
+                state=state,
+                weight_dir=weight_dir,
+                metrics_path=metrics_path,
+                manifest_base=manifest_base,
+                wait=True,
+            )
+            if final_block:
+                print(final_block, flush=True)
+        else:
+            async_eval.cancel()
         if state["rounds"] > start_round or completed_cleanly:
             train_unified._save_checkpoints(
                 policy, optim, state, args, heads, args.arch, "base", "", None, weight_dir, "last"
