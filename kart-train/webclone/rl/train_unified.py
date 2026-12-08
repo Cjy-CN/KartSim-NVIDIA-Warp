@@ -899,6 +899,7 @@ def main(args=None) -> None:
     if getattr(args, "race", False):
         ckpt_path = Path(args.init) if getattr(args, "init", "") else (weight_dir / "best.pt")
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        ckpt_args = ckpt.get("args") if isinstance(ckpt.get("args"), dict) else {}
         arch = model_registry.infer_arch(ckpt)
         spec = model_registry.get_backbone(arch)
         heads = list(checkpoint_heads(ckpt))
@@ -906,6 +907,10 @@ def main(args=None) -> None:
         policy.load_state_dict(ckpt["policy"], strict=True)
         if spec.is_foundation:
             policy.obs_schema = OBS_SCHEMA_NATIVE if _resolve_use_native_obs(spec, args, ckpt) else OBS_SCHEMA_BRIDGE
+        if not int(getattr(args, "window", 0) or 0):
+            args.window = int(ckpt_args.get("window") or spec.default_window)
+        if getattr(args, "min_repress_ticks", None) is None:
+            args.min_repress_ticks = int(ckpt_args.get("min_repress_ticks", spec.min_repress_ticks))
         policy.eval()
         ksv_out = Path(args.ksv) if getattr(args, "ksv", "") else None
         traj_out = Path(args.trajectory) if getattr(args, "trajectory", "") else None
@@ -1069,7 +1074,12 @@ def main(args=None) -> None:
     model_store.write_manifest(weight_dir, manifest_base)
 
     B, T, D = pool.total, int(args.rollout), pool.obs_dim
-    window_len = int(getattr(args, "window", spec.default_window))
+    hint_args = (
+        schema_hint_ckpt.get("args")
+        if isinstance(schema_hint_ckpt, dict) and isinstance(schema_hint_ckpt.get("args"), dict)
+        else {}
+    )
+    window_len = int(getattr(args, "window", 0) or hint_args.get("window") or spec.default_window)
     gamma = float(getattr(args, "gamma", None) or 0.997)
     lam = float(getattr(args, "lam", None) or 0.95)
     clip = float(getattr(args, "clip", 0.2))

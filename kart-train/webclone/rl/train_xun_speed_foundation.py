@@ -1031,6 +1031,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--active-slots", type=int, default=42, help="Concurrent WarpKartVecEnv slots resident in 80GB+ VRAM")
     ap.add_argument("--total-envs", type=int, default=5376, help="Total parallel GPU environments across active slots")
     ap.add_argument("--rollout", type=int, default=128, help="Decision steps per rollout round")
+    ap.add_argument("--window", type=int, default=FOUNDATION_WINDOW, help="Temporal history window frames (Foundation standard = 32)")
     ap.add_argument("--repeat", type=int, default=2, help="Physics frames per decision (2 = 31.25 Hz standard)")
     ap.add_argument("--episode-steps", type=int, default=1100, help="Max steps per training episode before truncation bootstrap")
     ap.add_argument("--rotate-every", type=int, default=4, help="Rotate all active track/kart/build/pet slots every N rounds")
@@ -1362,8 +1363,10 @@ def main(argv: list[str] | None = None) -> int:
     started = time.time()
     deadline = started + float(args.hours) * 3600.0 if float(args.hours) > 0 else float("inf")
 
+    win_frames = max(1, int(getattr(args, "window", FOUNDATION_WINDOW) or FOUNDATION_WINDOW))
+    args.window = win_frames
     obs = pool.reset_all()
-    f_hist = SingleFrameHistoryBuffer(B, window=FOUNDATION_WINDOW, device=device)
+    f_hist = SingleFrameHistoryBuffer(B, window=win_frames, device=device)
     win, hvalid = f_hist.reset_all(obs)
 
     # Pre-allocate rollout tensors ONCE in GPU HBM to eliminate per-round allocation churn
@@ -1380,7 +1383,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Create a compatible eval args namespace for `_eval_one_target`
     eval_args = argparse.Namespace(**vars(args))
-    eval_args.window = FOUNDATION_WINDOW
+    eval_args.window = win_frames
     eval_args.obs_mode = "native"
     eval_args.steer_choices = 4
     eval_args.finish_drift_guard = False

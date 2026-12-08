@@ -376,6 +376,122 @@ class ModelStoreAndLoraTests(unittest.TestCase):
                     self.assertEqual(raw_out, b"LIGHT_LORA_BYTES")
                     self.assertIn("best_lora", fname)
 
+    def test_foundation_eval_restores_obs_schema_and_window(self):
+        import argparse
+        import train
+        import train_unified
+        import train_xun_speed_foundation
+
+        # 1. train_xun_speed_foundation defaults --window to 32 (FOUNDATION_WINDOW)
+        xun_args = train_xun_speed_foundation.parse_args([])
+        self.assertEqual(xun_args.window, 32)
+
+        def run_cli(*argv: str):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = kart_cli.main(list(argv))
+            return rc, buf.getvalue()
+
+        with tempfile.TemporaryDirectory(prefix="kart-foundation-eval-") as td:
+            mroot = Path(td)
+            pol = model_registry.build_policy("foundation_base")
+
+            # 2. Legacy/existing Xun foundation checkpoint without "window" key in ckpt["args"]
+            native_ckpt = mroot / "xun_native.pt"
+            torch.save(
+                {
+                    "policy": pol.state_dict(),
+                    "arch": "foundation_base",
+                    "foundation_version": 1,
+                    "obs_schema": "foundation_obs_v1",
+                    "heads": [4, 3, 2, 2, 2],
+                    "args": {"repeat": 2},
+                    "state": {"rounds": 40},
+                },
+                native_ckpt,
+            )
+
+            # 3. Bridge-schema foundation checkpoint with custom window=24
+            bridge_ckpt = mroot / "bridge_custom_win.pt"
+            torch.save(
+                {
+                    "policy": pol.state_dict(),
+                    "arch": "foundation_base",
+                    "foundation_version": 1,
+                    "obs_schema": "pro137_bridge_v1",
+                    "heads": [4, 3, 2, 2, 2],
+                    "args": {"repeat": 2, "window": 24},
+                    "state": {"rounds": 12},
+                },
+                bridge_ckpt,
+            )
+
+            captured: list[tuple[str, int]] = []
+
+            def fake_eval_one_target(policy_obj, spec_obj, entry_obj, dev_obj, eval_args_obj, **kwargs):
+                captured.append((getattr(policy_obj, "obs_schema", ""), int(getattr(eval_args_obj, "window", -1))))
+                return ("finished", 112.34, 6500.0, "fake_ok")
+
+            with mock.patch.object(train, "prepare", return_value=(mroot / "dummy.track", {"laps": 2, "name": "Village"})), \
+                 mock.patch.object(train_unified, "_eval_one_target", side_effect=fake_eval_one_target):
+                rc, out = run_cli("eval", "--model", str(native_ckpt), "--track", "village_R01", "--kart", "0", "--device", "cpu", "--json")
+                self.assertEqual(rc, 0, out)
+                res_native = json.loads(out)
+                self.assertEqual(res_native["window"], 32)
+                self.assertEqual(res_native["obsSchema"], "foundation_obs_v1")
+                self.assertEqual(captured[-1], ("foundation_obs_v1", 32))
+
+                rc, out = run_cli("eval", "--model", str(bridge_ckpt), "--track", "village_R01", "--kart", "0", "--device", "cpu", "--json")
+                self.assertEqual(rc, 0, out)
+                res_bridge = json.loads(out)
+                self.assertEqual(res_bridge["window"], 24)
+                self.assertEqual(res_bridge["obsSchema"], "pro137_bridge_v1")
+                self.assertEqual(captured[-1], ("pro137_bridge_v1", 24))
+
+                # 4. train_unified --race also inherits custom window & obs_schema from checkpoint
+                import race_options
+                race_ns = argparse.Namespace(
+                    train_mode="single",
+                    arch="foundation_base",
+                    name="race_probe",
+                    models_dir=str(mroot),
+                    map="village_R01",
+                    kart=0,
+                    kart_build="",
+                    flying_pet=0,
+                    mode=race_options.DEFAULT_MODE,
+                    speed_version=race_options.DEFAULT_VERSION,
+                    speed_tier=race_options.DEFAULT_TIER,
+                    repeat=2,
+                    race=True,
+                    init=str(bridge_ckpt),
+                    device="cpu",
+                    ksv="",
+                    trajectory="",
+                    ksv_name="AI",
+                )
+                with redirect_stdout(io.StringIO()):
+                    train_unified.main(race_ns)
+                self.assertEqual(captured[-1], ("pro137_bridge_v1", 24))
+
+            # 5. merge-lora on native foundation base preserves foundation_obs_v1 even if base_meta omits obs_schema
+            bdir = model_store.resolve_model_dir("f_base", {"train_mode": "base", "arch": "foundation_base"}, models_dir=mroot, create=True)
+            torch.save(torch.load(native_ckpt, map_location="cpu", weights_only=False), bdir / "best.pt")
+            model_store.write_manifest(bdir, {"name": "f_base", "kind": "base", "arch": "foundation_base"})
+
+            ldir = model_store.resolve_model_dir("f_lora", {"train_mode": "lora", "base_model": "f_base", "arch": "foundation_base"}, models_dir=mroot, create=True)
+            f_pol = model_registry.build_policy("foundation_base")
+            f_pol.obs_schema = "foundation_obs_v1"
+            f_cfg = lora_mod.LoRAConfig(rank=4, alpha=8.0, scope="foundation_track")
+            lora_mod.inject_lora(f_pol, f_cfg)
+            torch.save(lora_mod.extract_lora_state(f_pol, f_cfg, base_meta={"arch": "foundation_base", "base_model": "f_base"}), ldir / "best_lora.pt")
+
+            merged_f = mroot / "merged_foundation.pt"
+            rc, out = run_cli("merge-lora", "--base", "f_base", "--lora", "f_lora", "--out", str(merged_f), "--models-dir", str(mroot), "--json")
+            self.assertEqual(rc, 0, out)
+            merged_payload = torch.load(merged_f, map_location="cpu", weights_only=False)
+            self.assertEqual(merged_payload.get("obs_schema"), "foundation_obs_v1")
+
 
 if __name__ == "__main__":
     unittest.main()

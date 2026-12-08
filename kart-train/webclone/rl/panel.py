@@ -326,7 +326,7 @@ def keys_export(name):
         seconds = job_best_seconds(row)
         raw_job = hub_data()["jobs"].get(name)
         cached_fg = model_store.output_path(name, "best_fingering.json", job=raw_job, runs_dir=farm.RUNS)
-        if cached_fg.is_file() and row.get("arch", "mlp_82").startswith("pro_"):
+        if cached_fg.is_file() and row.get("arch", "mlp_82").startswith(("pro_", "foundation_")):
             data = json.loads(cached_fg.read_text("utf-8"))
         else:
             try:
@@ -340,7 +340,7 @@ def keys_export(name):
                 scratch = Path(scratch)
                 snapshot, driver, output = scratch / "best.pt", scratch / "driver.json", scratch / "keys.json"
                 snapshot.write_bytes(model)  # a copy: training may replace the file meanwhile
-                if row.get("arch", "mlp_82").startswith("pro_"):
+                if row.get("arch", "mlp_82").startswith(("pro_", "foundation_")):
                     race_cmd = [
                         sys.executable, "-X", "utf8", "-u", str(HERE / "train.py"),
                         "--map", row["map"], "--kart", str(row["kart"]), "--race", "--init", str(snapshot),

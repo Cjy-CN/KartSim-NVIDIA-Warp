@@ -1173,7 +1173,19 @@ def _cmd_merge_lora(args: argparse.Namespace) -> int:
         "base_model": base_name,
         "lora_merged": True,
         **({"pro_version": 1} if arch.startswith("pro_") else {}),
-        **({"foundation_version": 1, "obs_schema": base_meta.get("obs_schema", "pro137_bridge_v1")} if arch.startswith("foundation_") else {}),
+        **(
+            {
+                "foundation_version": 1,
+                "obs_schema": (
+                    lora_ckpt.get("obs_schema")
+                    or base_meta.get("obs_schema")
+                    or base_ckpt.get("obs_schema")
+                    or train_unified.OBS_SCHEMA_NATIVE
+                ),
+            }
+            if arch.startswith("foundation_")
+            else {}
+        ),
     }
     tmp = out_path.with_suffix(".tmp")
     torch.save(payload, tmp)
@@ -1234,6 +1246,12 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         device = device[0]
     policy = model_registry.build_policy(arch, heads=heads).to(device)
     policy.load_state_dict(ckpt["policy"], strict=True)
+    if spec.is_foundation:
+        policy.obs_schema = (
+            train_unified.OBS_SCHEMA_NATIVE
+            if train_unified._resolve_use_native_obs(spec, args, ckpt)
+            else train_unified.OBS_SCHEMA_BRIDGE
+        )
     policy.eval()
 
     ksv_path = Path(args.ksv) if args.ksv else None
@@ -1247,13 +1265,19 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         tmp_dir = Path(tempfile.mkdtemp(prefix="kart-cli-eval-"))
         raw_traj = tmp_dir / "raw_trajectory.json"
 
+    resolved_window = (
+        int(args.window)
+        if int(getattr(args, "window", 0) or 0) > 0
+        else int(ckpt_args.get("window") or spec.default_window)
+    )
     eval_ns = argparse.Namespace(
         repeat=repeat,
         episode_steps=1000,
         official=1.0,
         workers=1,
         steer_choices=heads[0],
-        window=int(ckpt_args.get("window", 16)),
+        window=resolved_window,
+        obs_mode=str(getattr(args, "obs_mode", "auto") or "auto"),
         min_repress_ticks=int(ckpt_args.get("min_repress_ticks", spec.min_repress_ticks)),
     )
     try:
@@ -1273,6 +1297,8 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         "ok": True,
         "checkpoint": str(ckpt_path),
         "arch": arch,
+        "obsSchema": str(getattr(policy, "obs_schema", "")) if spec.is_foundation else "",
+        "window": resolved_window if spec.uses_window else 1,
         "track": track,
         "kart": kart,
         "build": build_code,
@@ -1431,6 +1457,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--speed-version", default="")
     p_eval.add_argument("--speed-tier", default="")
     p_eval.add_argument("--repeat", type=int, default=0)
+    p_eval.add_argument("--window", type=int, default=0, help="Override history window frames (0 = inherit checkpoint or backbone default)")
+    p_eval.add_argument("--obs-mode", choices=("auto", "native", "bridge"), default="auto", help="Foundation sensor mode (auto = inherit checkpoint obs_schema)")
     p_eval.add_argument("--ksv", default="", help="Optional output .ksv path")
     p_eval.add_argument("--fingering", default="", help="Optional output standard AI-leaderboard fingering .json path")
     p_eval.add_argument("--driver-name", default="AI")
