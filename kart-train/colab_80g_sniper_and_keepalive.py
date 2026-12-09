@@ -335,6 +335,11 @@ ALLOWED_HF_FILES = frozenset({
     LATEST_METRICS_NAME,
     BEST_PT_NAME,
     BEST_METRICS_NAME,
+    "logs/progress.csv",
+    "logs/metrics.jsonl",
+    "logs/manifest.json",
+    "logs/training_log.txt",
+    "logs/training_report.md",
 })
 
 
@@ -611,9 +616,10 @@ def sync_latest_and_best_to_hf(
     best_metrics: dict[str, Any] | None,
     update_best: bool,
     commit_msg: str,
+    extra_files: dict[str, Path] | None = None,
 ) -> dict[str, Any]:
-    """Atomically update `latest` (+ `latest_metrics.json`) and, when needed, `best` (+ `best_metrics.json`)
-    in private repo `repo_id`, while cleaning up any legacy or stray files and keeping private LFS storage compact."""
+    """Atomically update `latest` (+ `latest_metrics.json`), training logs (`logs/*`), and when needed `best`
+    (+ `best_metrics.json`) in private repo `repo_id`, while cleaning up stray files and compacting LFS."""
     from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi
 
     api = HfApi()
@@ -633,6 +639,10 @@ def sync_latest_and_best_to_hf(
             CommitOperationAdd(path_in_repo=LATEST_PT_NAME, path_or_fileobj=str(latest_pt)),
             CommitOperationAdd(path_in_repo=LATEST_METRICS_NAME, path_or_fileobj=str(latest_json_p)),
         ]
+        if extra_files:
+            for repo_rel, local_p in sorted(extra_files.items()):
+                if repo_rel in ALLOWED_HF_FILES and local_p.is_file() and local_p.stat().st_size > 0:
+                    ops.append(CommitOperationAdd(path_in_repo=repo_rel, path_or_fileobj=str(local_p)))
         uploaded_best = False
         if must_upload_best and best_pt is not None and best_pt.is_file() and best_metrics is not None:
             best_json_p = jtd_p / BEST_METRICS_NAME
@@ -1144,6 +1154,10 @@ def run_training_with_keepalive_and_hf_backup(
                 dl_jl = run_colab(["download", "-s", session_name, remote_metrics_jsonl, str(pulled_jsonl)], timeout=60.0)
                 if dl_jl.returncode == 0 and pulled_jsonl.is_file():
                     shutil.copy2(pulled_jsonl, local_out_dir / "metrics.jsonl")
+                pulled_tlog = td_path / "log.txt"
+                dl_tlog = run_colab(["download", "-s", session_name, f"{remote_mdir}/output/log.txt", str(pulled_tlog)], timeout=30.0)
+                if dl_tlog.returncode == 0 and pulled_tlog.is_file() and pulled_tlog.stat().st_size > 0:
+                    shutil.copy2(pulled_tlog, local_out_dir / "log.txt")
 
                 best_eval_rec, _ = _select_best_eval_from_jsonl(local_out_dir / "metrics.jsonl")
                 auth_best_round = int(best_eval_rec.get("round") or 0) if best_eval_rec is not None else 0
@@ -1231,6 +1245,13 @@ def run_training_with_keepalive_and_hf_backup(
                     or (best_is_prov != last_uploaded_best_is_prov)
                 )
                 best_tag = f"{resolved_best_round}{'(provisional)' if best_is_prov else '(NodeV8)'}"
+                log_bundle = {
+                    "logs/progress.csv": local_out_dir / "progress.csv",
+                    "logs/metrics.jsonl": local_out_dir / "metrics.jsonl",
+                    "logs/manifest.json": local_model_dir / "manifest.json",
+                    "logs/training_log.txt": local_out_dir / "log.txt",
+                    "logs/training_report.md": local_out_dir / "training_report.md",
+                }
                 info = sync_latest_and_best_to_hf(
                     repo_id=hf_repo,
                     latest_pt=local_last_path,
@@ -1240,8 +1261,9 @@ def run_training_with_keepalive_and_hf_backup(
                     update_best=should_update_best,
                     commit_msg=(
                         f"[{reason}] Sync latest(round={cur_round}, steps={cur_steps}) "
-                        f"& best(round={best_tag}) + metrics"
+                        f"& best(round={best_tag}) + metrics & logs"
                     ),
+                    extra_files=log_bundle,
                 )
                 backup_count += 1
                 last_uploaded_round = cur_round
