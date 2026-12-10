@@ -1,4 +1,4 @@
-"""Programmatic Zero-Copy / Zero-Sync CUDA Audit & RTX 3060 Ti Benchmark for Warp KartSim.
+"""Programmatic Zero-Copy / Zero-Sync CUDA Audit & GPU Throughput Benchmark for Warp KartSim.
 
 Usage:
     python -u kart-train/webclone/warp_env/bench_audit.py [--out <results.json>]
@@ -322,7 +322,7 @@ def main() -> None:
 
     audit = run_zero_copy_audit(device, B=512, T=256, K=32)
 
-    print("\n=== RTX 3060 Ti Throughput & VRAM Benchmark ===", flush=True)
+    print(f"\n=== {gpu_name} Throughput & VRAM Benchmark ===", flush=True)
     node_res = benchmark_node_baseline("village_R01", workers=6, envs_per=32, T=256, device=device, rounds=3)
     warp_results = [
         benchmark_warp_config("village_R01", B=256, T=256, K=32, device=device, rounds=3),

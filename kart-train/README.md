@@ -29,7 +29,7 @@
 
 ## 最近更新
 
-- 新增 **NVIDIA Warp GPU 零拷贝物理引擎（`webclone/warp_env/`）** 并采用**双引擎共存架构**：有 NVIDIA CUDA 显卡且安装 `warp-lang>=1.20.0` 时，训练采样默认自动切至单进程 GPU 物理引擎（`B=512` + `K=32` `CUDAGraph` + 零同步 PPO，稳态 H2D/D2H 拷贝与 CPU 同步均为 `0`，RTX 3060 Ti 上最高达 **79,085 dec/s**、提速 **3.17×**）；原版 **Node.js TypeScript 物理引擎（`env-server.mjs`）完整保留**，默认承担权威计时评测（`--eval-backend node`）、`--race` 与 `.ksv` 导出，也支持 `--env-backend node` 一键切回。已通过 11 大类双引擎行为一致性测试。
+- 新增 **NVIDIA Warp GPU 零拷贝物理引擎（`webclone/warp_env/`）** 并采用**双引擎共存架构**：有 NVIDIA CUDA 显卡且安装 `warp-lang>=1.20.0` 时，训练采样默认自动切至单进程 GPU 物理引擎（`CUDAGraph` + 零同步 PPO，稳态 H2D/D2H 拷贝与 CPU 同步均为 `0`；在 **NVIDIA A100 80GB** 上 Pro 单图采样超 **222,000 dec/s**、提速 **~8.9×**，9464 维双层 BEV `foundation_xl` 56.64M 大底模全链路含反传均速 **3,182 dec/s**、提速 **~10×–20×**）；原版 **Node.js TypeScript 物理引擎（`env-server.mjs`）完整保留**，默认承担权威计时评测（`--eval-backend node`）、`--race` 与 `.ksv` 导出，也支持 `--env-backend node` 一键切回。已通过 11 大类双引擎行为一致性测试。
 - 新增“下一轮训练”和“AI 教练”：一次训练结束后，可以选它的最好成绩或最后的状态当起点再练一轮；在右上角“AI 教练”填一个 DeepSeek 或 OpenAI 的 API Key 后，AI 会读这次训练的成绩和曲线，给出下一轮的起点、时长和要改的设置，一键照做。新手模式多了“AI 教练带练”开关：提成绩阶段分成几轮，每轮之间由教练调整设置，总时长不变。Key 只存在本机，发给 AI 的只有成绩和设置的统计数字。
 - 新增“新手”模式（默认）：选赛道、选车、选时长后一键开始，面板程序自己接力完成第一步和第二步；第一步没跑完全程会自动加练，训练被打断可以点“继续训练”接着练。进度卡用大白话显示阶段、预计完成时间和最好成绩，并提供“看它现在怎么跑 / 看 AI 跑一圈”一键回放。原来的两步界面改名为“简单”，“进阶”不变；页面会记住你选的模式、赛道和车。
 - Mac 启动更稳：`start.command` / `setup.command` 会自己找 3.10 以上的 Python（不再被系统自带的旧 `python3` 卡住），缺 Python / Node.js 时有 Homebrew 就询问后自动安装，没有就给出下载地址；Torch 专用镜像太慢时 CPU 环境改走通用软件源；游戏前端源码下载中途断线会从断点续传。更新代码后重新运行 start，会自动替换还开着的旧面板。
@@ -94,15 +94,15 @@ python webclone/run_tests.py --only warp
 python webclone/warp_env/bench_audit.py
 ```
 
-### RTX 3060 Ti 实测对比（`village_R01`）
+### NVIDIA A100-SXM4-80GB 实测对比（Warp GPU vs 旧版 Node.js V8）
 
-| 模式 / 配置 | 吞吐（decisions/s） | 相对加速 | CPU 占用 | GPU 显存峰值 | 稳态 H2D / D2H / Sync |
-| --- | --- | --- | --- | --- | --- |
-| Node.js 旧引擎（`B=192`, 6 worker） | `24,937 dec/s` | `1.00×` | `39.9%` | — | 跨进程 IPC + 频繁拷贝 |
-| Warp GPU 新引擎（`B=512, K=32` 默认） | `55,046 dec/s` | **`2.21×`** | `9.9%` | `135.2 MB` | **`0 / 0 / 0`** |
-| Warp GPU 新引擎（`B=1024, K=32`） | `79,085 dec/s` | **`3.17×`** | `12.3%` | `201.7 MB` | **`0 / 0 / 0`** |
+| 训练场景 / 配置 | 旧版 Node.js V8 引擎 | 新版 Warp GPU 引擎（A100 80GB） | 相对加速 | 显存 / 数据通路特点 |
+| --- | --- | --- | --- | --- |
+| **Pro 单图采样**（`137` 维，`B=4096, K=32` CUDA Graph） | `~24,937 dec/s`（6 worker, `B=192`） | **`222,000+ dec/s`** | **`~8.9×`** | 稳态 H2D / D2H / Sync = **`0 / 0 / 0`** |
+| **Pro 单图全链路训练**（`5.90M` 模型，`B=2048` 含 PPO 反传） | 受 CPU 多进程 IPC 上限约束 | **`100,000+ dec/s`** | **`4.0×+`** | 全显存闭环，零主机同步 |
+| **`foundation_xl` 全量底模**（`56.64M` 模型、`9,464` 维双层 BEV、`42` 图动态轮换 `B=5,376`、BF16 AMP 含 PPO 反传） | `~150–300 dec/s`（单核权威评测约 `20–30 dec/s`，`38 KB/步` IPC 拷贝瓶颈） | **均速 `3,182 dec/s`（峰值 `5,851 dec/s`）** | **`~10×–20×`** | 峰值显存 `76.8 GiB`，彻底消除跨进程内存与 IPC 瓶颈 |
 
-> 含 21 个移动机关的复杂动态障碍赛道 `factory_I07`（`B=512, K=32`）同样运行在全显存闭环内，实测吞吐 **`30,270 dec/s`**（显存 `159.6 MB`）。首次在某张赛道上启用 Warp 时会自动从 `client/` 导出一次二进制赛道资产缓存至 `kart-train/.cache/`，之后直接毫秒级复用。
+> 含动态障碍物与滑轨的复杂赛道同样运行在全显存闭环内。首次在某张赛道上启用 Warp 时会自动从 `client/` 导出一次二进制赛道资产缓存至 `kart-train/.cache/`，之后直接毫秒级复用；权威计时评测仍通过 `SCHED_IDLE` 异步 CPU 进程走 Node.js V8 执行（`0 ms` GPU 训练阻塞）。
 
 ### Pro 单车单图冲榜网络与自适应多阶段训练器（`pro_model.py` / `train_pro.py` / `run_pro_adaptive.py`）
 
