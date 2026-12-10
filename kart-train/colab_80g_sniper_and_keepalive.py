@@ -998,13 +998,21 @@ run(f"{sys.executable} -m pip install -q -U 'warp-lang>=1.20.0' 'huggingface_hub
             local_best = local_model_dir / "best.pt"
             if local_best.is_file() and local_best.stat().st_size > 1024 * 1024:
                 upload_file_chunked_to_colab(session_name, local_best, f"{remote_mdir}/best.pt", chunk_mb=24)
-            for aux_rel in ("manifest.json", "output/metrics.jsonl", "output/progress.csv"):
-                aux_p = local_model_dir / aux_rel
-                if aux_p.is_file():
-                    up_aux = run_colab(["upload", "-s", session_name, str(aux_p), f"{remote_mdir}/{aux_rel}"], timeout=60.0)
-                    if up_aux.returncode != 0:
-                        raise RuntimeError(f"Failed uploading {aux_rel} to Colab: {up_aux.stderr}")
 
+        # Ensure remote `output/` directory exists and sync aux metadata/history logs before launching trainer
+        run_colab(
+            ["exec", "-s", session_name, "--timeout", "30"],
+            timeout=45.0,
+            input_text=f"import os; os.makedirs({remote_mdir + '/output'!r}, exist_ok=True)\n",
+        )
+        for aux_rel in ("manifest.json", "output/metrics.jsonl", "output/progress.csv", "output/log.txt"):
+            aux_p = local_model_dir / aux_rel
+            if aux_p.is_file() and aux_p.stat().st_size > 0:
+                up_aux = run_colab(["upload", "-s", session_name, str(aux_p), f"{remote_mdir}/{aux_rel}"], timeout=60.0)
+                if up_aux.returncode != 0:
+                    log(f"[BOOTSTRAP WARN] Could not upload {aux_rel} to Colab: {(up_aux.stderr or '').strip()[-200:]}")
+
+        if need_upload_last:
             # Final PyTorch deserialization gate on Colab before launching trainer
             verify_r = run_colab(
                 ["exec", "-s", session_name, "--timeout", "90"],
