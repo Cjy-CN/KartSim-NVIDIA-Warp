@@ -211,7 +211,7 @@ class FoundationConsensusTests(unittest.TestCase):
         self.assertTrue(bool(abyss_patch_valid.all().item()))
 
     def test_3_vehicle_84_schema_pro137_bridge_and_single_frame_history(self):
-        # Verify 1-to-1 match between VEHICLE_TUNING_84_FIELDS and warp_env/state.py:VehicleTuning
+        # The ranking clock controls input timing. It is not a vehicle feature.
         state_py = (WEBCLONE / "warp_env" / "state.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(state_py)
         vt_fields = next(
@@ -219,8 +219,15 @@ class FoundationConsensusTests(unittest.TestCase):
             for cls in tree.body
             if isinstance(cls, ast.ClassDef) and cls.name == "VehicleTuning"
         )
-        self.assertEqual(len(vt_fields), 84)
-        self.assertEqual(set(vt_fields), set(fm.VEHICLE_TUNING_84_FIELDS))
+        features = fm.VEHICLE_TUNING_84_FIELDS
+        self.assertEqual(len(set(features)), 84)
+        self.assertNotIn("dual_boost_ranking_clock", features)
+        self.assertCountEqual(vt_fields, (*features, "dual_boost_ranking_clock"))
+        tuning = dict.fromkeys(vt_fields, 1.0)
+        with_clock = fm.extract_veh_phys_84(tuning)
+        tuning["dual_boost_ranking_clock"] = 0
+        self.assertEqual(with_clock.shape, (84,))
+        self.assertTrue(torch.equal(with_clock, fm.extract_veh_phys_84(tuning)))
 
         # Verify deduplicated fitting on repeated vehicle/pet physics vectors
         norm = fm.VehPhysNormalizer()
@@ -393,6 +400,9 @@ class FoundationConsensusTests(unittest.TestCase):
         lora_mod.inject_lora(lora_pol, cfg)
         lora_pol.eval()
 
+        # Match the frozen backbone in both runs. On CPU the history projection
+        # can round differently for trainable weights even under no_grad().
+        base_pol.requires_grad_(False)
         with torch.no_grad():
             log0_b, _, val0_b = base_pol.forward_actor_and_critic(fobs)
             log0_l, _, val0_l = lora_pol.forward_actor_and_critic(fobs)
@@ -460,6 +470,20 @@ class FoundationConsensusTests(unittest.TestCase):
             a_only, lp_only = actor_reader.predict_actor(fobs, deterministic=True)
         self.assertTrue(torch.equal(a_full, a_only))
         self.assertLess((lp_full - lp_only).abs().max().item(), 1e-6)
+
+    def test_foundation_track_action_head_receives_gradients_under_autocast(self):
+        policy = model_registry.build_policy("foundation_base")
+        lora_mod.inject_lora(policy, lora_mod.LoRAConfig(rank=16, alpha=32.0, scope="foundation_track"))
+        head = policy.actor.action_head
+        self.assertIsInstance(head, lora_mod.LoRALinear)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            logits, _, _ = policy.forward_actor_and_critic(_make_synthetic_native_obs(batch_size=1))
+        self.assertEqual(logits.dtype, torch.float32)
+        logits.sum().backward()
+        self.assertIsNone(head.base.weight.grad)
+        self.assertIsNotNone(head.lora_B.grad)
+        self.assertTrue(torch.isfinite(head.lora_B.grad).all())
+        self.assertGreater(head.lora_B.grad.abs().sum().item(), 0.0)
 
     def test_6_authoritative_node_closed_loop_ksv_and_fingering_cooldown_export(self):
         import os

@@ -1298,7 +1298,8 @@ class FoundationActor(nn.Module):
         cls_out = x[:, 0, :]
         with torch.amp.autocast(x.device.type, enabled=False):
             readout = self.out_norm((cls_out + foot_raw).float())
-            return F.linear(readout, self.action_head.weight.float(), self.action_head.bias.float())
+            # Call the module so an injected LoRA head contributes its trainable update.
+            return self.action_head(readout)
 
 
 class FoundationCriticBlock(nn.Module):
