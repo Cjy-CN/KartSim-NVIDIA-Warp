@@ -29,7 +29,7 @@ from .kernels_obstacles_rail import (
     step_obstacles_post_kart,
 )
 from .lidar import WarpRayGridLidar
-from .spatial import k_cross, k_dot, k_len, query_static_ray
+from .spatial import PHYSICS_OPTIONS, k_cross, k_dot, k_len, query_static_ray
 from .state import (
     DONE_FELL,
     DONE_FINISHED,
@@ -72,6 +72,8 @@ from .state import (
     VehicleTuning,
     WarpSimState,
 )
+
+wp.set_module_options(PHYSICS_OPTIONS)
 
 # RL constants bit-exact with webclone/bench/kartrl.ts
 REWARD_PER_M = wp.constant(0.05)
@@ -2766,7 +2768,7 @@ def launch_rl_auto_reset(
         dim=st.B,
         block_dim=128,
         inputs=[
-            force_mode, rl.cfg, st.tuning, sc.strict_mode,
+            force_mode, rl.cfg, st.tuning, sc.physics_ray_mode,
             sc.mesh_all.id, sc.mesh_floor.id, sc.has_floor, sc.wp_floor_to_orig,
             sc.wp_verts, sc.tri_normals,
             sc.cell_x0, sc.cell_y0, sc.cell_w, sc.cell_h,

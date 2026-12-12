@@ -20,14 +20,12 @@ INF_F32 = wp.constant(1.0e30)
 OBB_WINDOW = wp.constant(32)
 
 
-def configure_warp_parity(parity_mode: str = "fast") -> None:
-    """Configure Warp module compilation options before kernel compilation."""
-    fuse_fp = parity_mode != "strict"
-    wp.set_module_options({
-        "enable_backward": False,
-        "fast_math": False,
-        "fuse_fp": fuse_fp,
-    })
+# Node uses Math.fround after each multiply and add. Warp inlines device
+# functions into the *launching kernel's* module, so every physics module
+# installs these options once, before compilation. Scene creation must never
+# change compilation options for other live scenes or captured graphs.
+PHYSICS_OPTIONS = {"enable_backward": False, "fast_math": False, "fuse_fp": False}
+wp.set_module_options(PHYSICS_OPTIONS)
 
 
 # ---------------------------------------------------------------------------
@@ -63,11 +61,23 @@ def cell_coord(value: float) -> int:
 # ---------------------------------------------------------------------------
 
 @wp.func
+def _ray_offset(origin: wp.vec3, vertex: wp.vec3) -> wp.vec3:
+    return origin - vertex
+
+
+@wp.func
+def _ray_offset(origin: wp.vec3d, vertex: wp.vec3) -> wp.vec3:
+    # RayGrid accumulates sensor positions as JS numbers and applies fround
+    # only after subtracting the vertex. Physics rays already use float32.
+    return wp.vec3(origin - wp.vec3d(vertex))
+
+
+@wp.func
 def ray_tri_fraction_f32(
     a: wp.vec3,
     b: wp.vec3,
     c: wp.vec3,
-    origin: wp.vec3,
+    origin: Any,
     movement: wp.vec3,
 ) -> float:
     ab = b - a
@@ -79,17 +89,18 @@ def ray_tri_fraction_f32(
     if det > -PARALLEL_EPSILON and det < PARALLEL_EPSILON:
         return INF_F32
     inv = 1.0 / det
-    sx = origin[0] - a[0]
-    sy = origin[1] - a[1]
-    sz = origin[2] - a[2]
+    offset = _ray_offset(origin, a)
+    sx = offset[0]
+    sy = offset[1]
+    sz = offset[2]
     u = ((sx * px + sy * py) + sz * pz) * inv
-    if u < -1.0e-5 or u > 1.00001:
+    if u < 0.0 or u > 1.0:
         return INF_F32
     cx = sy * ab[2] - sz * ab[1]
     cy = sz * ab[0] - sx * ab[2]
     cz = sx * ab[1] - sy * ab[0]
     v = ((movement[0] * cx + movement[1] * cy) + movement[2] * cz) * inv
-    if v < -1.0e-5 or (u + v) > 1.00001:
+    if v < 0.0 or (u + v) > 1.0:
         return INF_F32
     frac = ((ac[0] * cx + ac[1] * cy) + ac[2] * cz) * inv
     if frac >= 0.0 and frac <= 1.0:
@@ -154,23 +165,22 @@ def query_static_ray_strict(
     cell_tris: wp.array(dtype=int),
     cell_min_y: wp.array(dtype=float),
     cell_max_y: wp.array(dtype=float),
-    origin: wp.vec3,
+    origin: Any,
     movement: wp.vec3,
     include_walls: int,
 ) -> wp.vec2:
     """Bit-exact JS StaticTrackSurface.queryBest over boundless GPU CSR 4m cell grid."""
     if cell_w <= 0 or cell_h <= 0:
         return wp.vec2(INF_F32, -1.0)
-    ex = origin[0] + movement[0]
-    ey = origin[1] + movement[1]
-    ez = origin[2] + movement[2]
-    ray_min_y = wp.min(origin[1], ey) - HEIGHT_EPSILON
-    ray_max_y = wp.max(origin[1], ey) + HEIGHT_EPSILON
+    start_point = wp.vec3(origin)
+    end_point = start_point + movement
+    ray_min_y = wp.min(start_point[1], end_point[1]) - HEIGHT_EPSILON
+    ray_max_y = wp.max(start_point[1], end_point[1]) + HEIGHT_EPSILON
 
-    min_x = wp.max(cell_coord(wp.min(origin[0], ex)), cell_x0) - cell_x0
-    max_x = wp.min(cell_coord(wp.max(origin[0], ex)), cell_x0 + cell_w - 1) - cell_x0
-    min_y = wp.max(cell_coord(-wp.max(origin[2], ez)), cell_y0) - cell_y0
-    max_y = wp.min(cell_coord(-wp.min(origin[2], ez)), cell_y0 + cell_h - 1) - cell_y0
+    min_x = wp.max(cell_coord(wp.min(start_point[0], end_point[0])), cell_x0) - cell_x0
+    max_x = wp.min(cell_coord(wp.max(start_point[0], end_point[0])), cell_x0 + cell_w - 1) - cell_x0
+    min_y = wp.max(cell_coord(-wp.max(start_point[2], end_point[2])), cell_y0) - cell_y0
+    max_y = wp.min(cell_coord(-wp.min(start_point[2], end_point[2])), cell_y0 + cell_h - 1) - cell_y0
     if min_x > max_x or min_y > max_y:
         return wp.vec2(INF_F32, -1.0)
 
@@ -194,10 +204,19 @@ def query_static_ray_strict(
                 b = tri_verts[ti * 3 + 1]
                 c = tri_verts[ti * 3 + 2]
                 frac = ray_tri_fraction_f32(a, b, c, origin, movement)
-                # Matches JS StaticTrackSurface: !(fraction > bestFraction) -> tie takes later
-                if frac <= 1.0 and frac <= best_frac:
-                    best_frac = frac
-                    best_tri = ti
+                if frac > 1.0 or frac > best_frac:
+                    continue
+                # Node stamps each triangle on first visit. A later *new*
+                # triangle wins an exact tie, a duplicate in another cell
+                # must not undo that choice. Only scan for duplicates on ties.
+                if frac == best_frac and (cy != min_y or cx != min_x):
+                    key = first_cell_key_in_rect(
+                        ti, min_x, max_x, min_y, max_y, cell_w, cell_offsets, cell_tris
+                    )
+                    if key != pack_cell_key(cy - min_y, cx - min_x, j - start):
+                        continue
+                best_frac = frac
+                best_tri = ti
     return wp.vec2(best_frac, float(best_tri))
 
 
@@ -614,8 +633,11 @@ def collect_ordered_obb_window(
 class WarpScene:
     """GPU-resident static + dynamic obstacle scene backed by NVIDIA Warp wp.Mesh LBVHs."""
 
+    # Contact points feed back into the next suspension step. Always use
+    # Node's segment fractions and tie order here, even with fast sensors.
+    physics_ray_mode = 1
+
     def __init__(self, assets: WarpTrackAssets, device: str = "cuda:0", parity_mode: str = "fast"):
-        configure_warp_parity(parity_mode)
         self.assets = assets
         self.device = device
         self.parity_mode = parity_mode

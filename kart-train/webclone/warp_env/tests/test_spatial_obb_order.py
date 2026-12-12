@@ -21,7 +21,34 @@ from warp_env.spatial import (
     WarpScene,
     collect_ordered_obb_window,
     query_static_ray,
+    query_static_ray_strict,
+    ray_tri_fraction_f32,
 )
+
+
+@wp.kernel
+def _ray_boundary_cases(
+    vertices: wp.array(dtype=wp.vec3),
+    normals: wp.array(dtype=wp.vec3),
+    offsets: wp.array(dtype=int),
+    faces: wp.array(dtype=int),
+    heights: wp.array(dtype=float),
+    result: wp.array(dtype=float),
+):
+    a = wp.vec3(0.0, 0.0, 0.0)
+    b = wp.vec3(1.0, 0.0, 0.0)
+    c = wp.vec3(0.0, 0.0, 1.0)
+    down = wp.vec3(0.0, -1.0, 0.0)
+    result[0] = ray_tri_fraction_f32(a, b, c, wp.vec3(0.75, 0.5, 0.25), down)
+    result[1] = ray_tri_fraction_f32(a, b, c, wp.vec3(0.750005, 0.5, 0.25), down)
+    result[2] = ray_tri_fraction_f32(a, b, c, wp.vec3(-0.000005, 0.5, 0.25), down)
+    result[3] = ray_tri_fraction_f32(a, b, c, wp.vec3(0.25, 0.5, -0.000005), down)
+    hit = query_static_ray_strict(
+        vertices, normals, 0, 0, 2, 1, offsets, faces, heights, heights,
+        wp.vec3(3.5, 0.5, 0.0), wp.vec3(1.0, -1.0, 0.0), 0,
+    )
+    result[4] = hit[0]
+    result[5] = hit[1]
 
 
 @wp.kernel
@@ -86,6 +113,24 @@ class TestSpatialObbOrder(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         wp.init()
+
+    def test_ray_edge_and_duplicate_cell_visits(self) -> None:
+        # Two coplanar triangles in the first cell. Triangle 0 appears again
+        # in the next cell. Node visits 0, 1 once each and keeps 1 on the tie.
+        dev = "cuda:0"
+        tri = [[3, 0, -1], [5, 0, -1], [4, 0, 1]]
+        out = wp.zeros(6, dtype=float, device=dev)
+        wp.launch(_ray_boundary_cases, dim=1, device=dev, inputs=[
+            wp.array(tri * 2, dtype=wp.vec3, device=dev),
+            wp.array([[0, 1, 0]] * 2, dtype=wp.vec3, device=dev),
+            wp.array([0, 2, 3], dtype=int, device=dev),
+            wp.array([0, 1, 0], dtype=int, device=dev),
+            wp.zeros(2, dtype=float, device=dev), out,
+        ])
+        hits = out.numpy()
+        self.assertEqual(hits[0], 0.5)
+        self.assertTrue(np.all(hits[1:4] > 1.0))
+        np.testing.assert_array_equal(hits[4:], [0.5, 1.0])
 
     def test_two_wall_cell_order_1_0(self) -> None:
         """Astra's minimal repro: tri 0 at x=4.2 (col 1), tri 1 at x=3.8 (col 0).

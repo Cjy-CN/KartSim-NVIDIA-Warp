@@ -22,7 +22,7 @@ WEBCLONE_DIR = Path(__file__).resolve().parents[2]
 if str(WEBCLONE_DIR) not in sys.path:
     sys.path.insert(0, str(WEBCLONE_DIR))
 
-from warp_env.asset_cache import load_or_export_assets
+from warp_env.asset_cache import ensure_track_file, load_or_export_assets
 from warp_env.tests.parity_harness import (
     compare_physics_traces,
     compare_rl_traces,
@@ -566,6 +566,63 @@ class TestBehavioralParity(unittest.TestCase):
         _, w3, _ = self._run_and_assert_physics("cat9_bcharge_beach", pos_tol=3e-2, vel_tol=0.15, kmh_tol=0.5)
         self.assertIn(5, [f["surfaceCode"] for f in w3["frames"]], "Expected bcharge surface (code=5)")
 
+    def test_sustained_steering_and_drift_match_every_frame(self) -> None:
+        # Short straight-line tests hide one-ULP errors in steering, suspension
+        # and wheel hits. Exercise these without embedding a player's inputs.
+        cycle = (
+            [K_UP] * 67 + [K_UP | K_LEFT] * 15 + [K_UP | K_LEFT | K_DRIFT] * 8
+            + [K_UP | K_LEFT] * 7 + [K_UP | K_RIGHT] * 5 + [K_UP] * 6
+            + [K_NONE] * 3 + [K_UP] * 36 + [K_UP | K_RIGHT] * 15
+            + [K_UP | K_RIGHT | K_DRIFT] * 7 + [K_UP | K_RIGHT] * 8
+            + [K_UP | K_LEFT] * 8 + [K_NONE] * 3 + [K_UP | K_BOOST] * 20
+            + [K_UP] * 10 + [K_UP | K_EXCEED] * 12 + [K_UP] * 18
+        )
+        sc = {
+            "id": "sustained", "mode": "physics", "track": "pirate_R01",
+            "startType": "official", "kartItemId": 1587, "dualBoost": "keys",
+            "keys": [K_UP | K_LEFT] * 6 + [K_UP | K_RIGHT] * 4 + [K_UP] * 4
+                    + [K_UP | K_LEFT] * 8 + [K_UP] * 3 + [K_UP | K_RIGHT] * 6
+                    + [K_UP] * 5 + cycle * 4,
+        }
+        ensure_track_file(sc["track"])
+        ref = run_node_oracle_batch([sc])[sc["id"]]["frames"]
+        self.assertFalse(ref[-1]["done"])
+        self.assertTrue(any(frame["drifting"] for frame in ref))
+        for mode in ("fast", "strict"):
+            with self.subTest(mode=mode):
+                frames = run_warp_scenario(sc, parity=mode)["frames"]
+                self.assertEqual(len(ref), len(frames))
+                for expected, actual in zip(ref, frames):
+                    for key in ("pos", "vel", "ang", "right", "fwd", "up", "wheelHits",
+                                "wheelComp", "physicsState", "boostTime", "boostGauge",
+                                "drifting", "nitro", "rescues", "done", "raceMs"):
+                        self.assertEqual(expected[key], actual[key],
+                                         f"tick={expected['tick']} field={key} mode={mode}")
+
+    def test_full_race_from_grid_matches_node_at_every_decision(self) -> None:
+        # A complete straight course with a 160 ms throttle release. Keep the
+        # first terminal state so an automatic reset cannot hide a mismatch.
+        throttle = [0, 1, 0, 0, 0]
+        sc = {
+            "id": "full_race", "mode": "rl", "track": "village_I11",
+            "kartItemId": 1587, "laps": 1, "dualBoost": "keys",
+            "startType": "official", "autoReset": False,
+            "rlOptions": {"repeat": 2, "maxSteps": 600, "officialProb": 1.0, "finishDriftGuard": False},
+            "actions": [throttle] * 55 + [[0, 0, 0, 0, 0]] * 5 + [throttle] * 450,
+        }
+        ensure_track_file(sc["track"])
+        ref = run_node_oracle_batch([sc])[sc["id"]]["steps"]
+        self.assertEqual(ref[-1]["outcome"], 1)
+        self.assertGreater(ref[-1]["raceMs"], 0)
+        for mode in ("fast", "strict"):
+            with self.subTest(mode=mode):
+                steps = run_warp_scenario(sc, parity=mode)["steps"]
+                self.assertEqual(len(ref), len(steps))
+                for expected, actual in zip(ref, steps):
+                    for key in ("pos", "vel", "kmh", "done", "outcome", "raceMs"):
+                        self.assertEqual(expected[key], actual[key],
+                                         f"step={expected['step']} field={key} mode={mode}")
+
     # ---- Category 11 ----
     def test_cat11_rl_contract_obs_rewards_rescues_outcomes(self) -> None:
         self._run_and_assert_rl("cat11_rl_obs_rewards_ksv", obs_tol=3e-2, rew_tol=3e-2, pos_tol=5e-2)
@@ -576,8 +633,14 @@ class TestBehavioralParity(unittest.TestCase):
         self.assertEqual(w_tr["steps"][19]["outcome"], 5, "Expected truncated outcome=5")
         _, w_rs, _ = self._run_and_assert_rl("cat11_rl_low_y_rescue", obs_tol=3e-2, rew_tol=3e-2, pos_tol=5e-2)
         self.assertGreaterEqual(w_rs["steps"][0]["rescues"], 1, "Expected y < -5 rescue on first decision")
-        _, w_fin, _ = self._run_and_assert_rl("cat11_rl_finish_and_drift_guard", obs_tol=5e-2, rew_tol=5e-2, pos_tol=0.1)
-        self.assertEqual(w_fin["steps"][-1]["outcome"], 1, "Expected finished outcome=1")
+        for mode in ("fast", "strict"):
+            n_fin, w_fin, _ = self._run_and_assert_rl(
+                "cat11_rl_finish_and_drift_guard", obs_tol=5e-2, rew_tol=5e-2, pos_tol=0.1, parity=mode,
+            )
+            # The lateral rays run along a road seam here. Keep both the
+            # wall ranges and cliff flags aligned at the original pose.
+            np.testing.assert_allclose(w_fin["obs0"][58:80], n_fin["obs0"][58:80], rtol=0, atol=1e-5)
+            self.assertEqual(w_fin["steps"][-1]["outcome"], 1, "Expected finished outcome=1")
         self._run_and_assert_rl("cat11_rl_shortcut_mine", obs_tol=5e-2, rew_tol=5e-2, pos_tol=0.1)
 
 

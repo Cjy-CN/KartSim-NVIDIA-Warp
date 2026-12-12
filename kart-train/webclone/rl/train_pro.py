@@ -232,7 +232,7 @@ def main() -> None:
     ap.add_argument("--env-backend", choices=("auto", "warp", "node"), default="auto",
                     help="rollout simulation backend: NVIDIA Warp GPU ('warp') or Node child pool ('node')")
     ap.add_argument("--warp-parity", choices=("fast", "strict"), default="fast",
-                    help="Warp static raycast mode: 'fast' (BVH) or 'strict' (exact cell-grid parity)")
+                    help="Warp sensors: fast (LBVH floor probes) or strict (grid). Both use grid-based wheel contact.")
     ap.add_argument("--graph-steps", type=int, default=32,
                     help="rollout steps K captured per CUDA Graph replay in Warp mode (0 = eager stream)")
     ap.add_argument("--pipeline", type=int, default=2)

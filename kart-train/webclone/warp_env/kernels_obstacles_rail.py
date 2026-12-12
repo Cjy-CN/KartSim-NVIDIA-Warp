@@ -12,6 +12,7 @@ from __future__ import annotations
 import warp as wp
 
 from .spatial import (
+    PHYSICS_OPTIONS,
     FLOOR_NORMAL_Y,
     INF_F32,
     WarpScene,
@@ -86,6 +87,8 @@ from .state import (
     VehicleTuning,
     WarpSimState,
 )
+
+wp.set_module_options(PHYSICS_OPTIONS)
 
 # Exact IEEE-754 float32 bit constants from client/src/driving/orientation-math.ts
 QUAT_INTERP_SHAPE = wp.constant(0.8227968811988831)    # bits 1062380241
@@ -2852,7 +2855,7 @@ def launch_special_road(state: WarpSimState, stream=None) -> None:
         dim=state.B,
         block_dim=64,
         inputs=[
-            state.tuning, has_obs, sc.strict_mode,
+            state.tuning, has_obs, sc.physics_ray_mode,
             sc.mesh_all.id, sc.mesh_floor.id, sc.has_floor, sc.wp_floor_to_orig,
             sc.wp_verts, sc.tri_normals, sc.tri_aux, sc.tri_surface_code, sc.tri_road_factor,
             sc.tri_rail_id, sc.tri_road_cmd_kind, sc.tri_road_cmd_params,
@@ -2906,7 +2909,7 @@ def launch_rail_transitions(state: WarpSimState, seconds: float, high_hit_only: 
         dim=state.B,
         block_dim=64,
         inputs=[
-            seconds, high_hit_only, state.tuning, rt.rail_capture_dist, rt.num_sections, sc.strict_mode,
+            seconds, high_hit_only, state.tuning, rt.rail_capture_dist, rt.num_sections, sc.physics_ray_mode,
             sc.mesh_all.id, sc.mesh_floor.id, sc.has_floor, sc.wp_floor_to_orig,
             sc.wp_verts, sc.tri_normals, sc.tri_aux, sc.tri_surface_code, sc.tri_road_factor,
             sc.tri_rail_id, sc.tri_road_cmd_kind, sc.tri_road_cmd_params,

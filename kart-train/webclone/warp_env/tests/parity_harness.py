@@ -26,6 +26,7 @@ from warp_env.kernels_input_frame import launch_frame_begin, launch_frame_end
 from warp_env.kernels_obstacles_rail import prepare_obstacle_templates
 from warp_env.kernels_rl import (
     WarpRlState,
+    _reset_vehicle_basis_from_forward,
     launch_post_frame,
     launch_rl_auto_reset,
     launch_rl_decision_end,
@@ -35,7 +36,7 @@ from warp_env.kernels_rl import (
 )
 from warp_env.kernels_substep import launch_substeps
 from warp_env.lidar import WarpRayGridLidar
-from warp_env.spatial import WarpScene
+from warp_env.spatial import PHYSICS_OPTIONS, WarpScene
 from warp_env.state import (
     F_CHARGER_ACTIVE,
     F_CHARGER_ENABLED,
@@ -56,6 +57,8 @@ from warp_env.state import (
     WarpSimState,
 )
 from warp_env.vec_env import WarpKartVecEnv
+
+wp.set_module_options(PHYSICS_OPTIONS)
 
 
 def ensure_oracle_bundle() -> Path:
@@ -103,35 +106,19 @@ def run_node_oracle_batch(scenarios: list[dict[str, Any]]) -> dict[str, Any]:
         return data["results"]
 
 
-def _basis_from_forward_up(fwd_in: list[float], up_in: list[float] | None = None):
-    """Exact match of client resetFromRouteFrame basis construction."""
-    f = np.array(fwd_in, dtype=np.float32)
-    flen = float(np.linalg.norm(f))
-    if flen < 1e-6:
-        f = np.array([0.0, 0.0, 1.0], dtype=np.float32)
-    else:
-        f = (f / np.float32(flen)).astype(np.float32)
-    if up_in is None:
-        u = np.array([0.0, 1.0, 0.0], dtype=np.float32)
-    else:
-        u = np.array(up_in, dtype=np.float32)
-        ulen = float(np.linalg.norm(u))
-        u = (u / np.float32(ulen)).astype(np.float32) if ulen > 1e-6 else np.array([0.0, 1.0, 0.0], dtype=np.float32)
-    # Client: right = normalize(cross(forward, up)) or (up x forward)?
-    # Check orientation-math: in right-handed KartSim route basis, right = normalize(forward x up) or (up x forward)?
-    # From kernels_rl.py:_reset_vehicle_basis_from_forward: r = normalize(vec3(f.z, 0, -f.x)), u = normalize(cross(r, f))
-    r = np.cross(u, f).astype(np.float32)
-    # Wait: cross([0,1,0], [fx,0,fz]) = [fz, 0, -fx]! Matches (f.z, 0, -f.x) identically!
-    rlen = float(np.linalg.norm(r))
-    if rlen < 1e-6:
-        r = np.array([1.0, 0.0, 0.0], dtype=np.float32)
-    else:
-        r = (r / np.float32(rlen)).astype(np.float32)
-    u2 = np.cross(f, r).astype(np.float32)
-    # Wait: cross([fx,0,fz], [fz,0,-fx]) = [0, fx^2+fz^2, 0] = [0, +1, 0]!
-    u2len = float(np.linalg.norm(u2))
-    u2 = (u2 / np.float32(u2len)).astype(np.float32) if u2len > 1e-6 else np.array([0.0, 1.0, 0.0], dtype=np.float32)
-    return r, f, u2
+@wp.kernel
+def _practice_basis(
+    position: wp.vec3,
+    forward: wp.vec3,
+    pos: wp.array(dtype=wp.vec3),
+    prev_pos: wp.array(dtype=wp.vec3),
+    right: wp.array(dtype=wp.vec3),
+    fwd: wp.array(dtype=wp.vec3),
+    up: wp.array(dtype=wp.vec3),
+):
+    # Use the actual Warp reset. Node keeps the route's forward vector as
+    # supplied and normalizes only the other two axes.
+    _reset_vehicle_basis_from_forward(0, position, forward, pos, prev_pos, right, fwd, up)
 
 
 def _set_wp_vec3(arr: wp.array, idx: int, vals: list[float] | np.ndarray) -> None:
@@ -156,16 +143,12 @@ def _apply_practice_pose_warp(sim: WarpSimState, rl: WarpRlState, sec: int, pose
     """Place env 0 at exact practice pose matching `KartEnv.resetAt(sec, pose)`."""
     dev = sim.device
     # Start from practice template via auto_reset(force_mode=3), then overwrite exact pose & route
-    p = np.array(pose["position"], dtype=np.float32)
-    r, f, u = _basis_from_forward_up(pose["forward"], pose.get("up"))
-
-    _set_wp_vec3(sim.pos, 0, p)
-    _set_wp_vec3(sim.prev_pos, 0, p)
+    wp.launch(_practice_basis, dim=1, device=dev, inputs=[
+        wp.vec3(*pose["position"]), wp.vec3(*pose["forward"]),
+        sim.pos, sim.prev_pos, sim.right, sim.fwd, sim.up,
+    ])
     _set_wp_vec3(sim.vel, 0, [0.0, 0.0, 0.0])
     _set_wp_vec3(sim.ang, 0, [0.0, 0.0, 0.0])
-    _set_wp_vec3(sim.right, 0, r)
-    _set_wp_vec3(sim.fwd, 0, f)
-    _set_wp_vec3(sim.up, 0, u)
     wc_h = sim.wheel_comp.numpy()
     wc_h[:, 0] = 0.5
     wp.copy(sim.wheel_comp, wp.array(wc_h, dtype=wp.float32, device=dev))
@@ -292,6 +275,13 @@ def apply_warp_overrides(sim: WarpSimState, rl: WarpRlState, ov: dict[str, Any] 
         _set_wp_scalar(sim.last_lap, 0, int(ov["lap"]))
 
 
+def _boost_gauge(sim: WarpSimState, numbers: np.ndarray) -> float:
+    """Round both operations as in mainVehicleGaugeRatio and the GPU observation."""
+    capacity = np.float32(max(sim.tuning.drift_max_gauge, 1.0))
+    amount = np.float32(numbers[N_COMMITTED_GAUGE] + numbers[N_PENDING_GAUGE])
+    return float(min(capacity, amount) / capacity)
+
+
 def _reanchor_rl_after_overrides(env: WarpKartVecEnv) -> None:
     """Re-sync RL episode tracking scalars and obs0 after custom pose/override injection."""
     sim, rl, rt = env.sim, env.rl, env.route
@@ -313,11 +303,10 @@ def _reanchor_rl_after_overrides(env: WarpKartVecEnv) -> None:
     metres = float(rt.branch_metres.numpy()[sec]) if rl.cfg.equal_branches else float(rt.chord.numpy()[sec])
     pot0 = frac * metres
 
-    gmax = max(float(sim.tuning.drift_max_gauge), 1.0)
     num0 = sim.num.numpy()[:, 0]
     i32_0 = sim.i32.numpy()[:, 0]
     flg0 = sim.flg.numpy()[:, 0]
-    bg = min(1.0, min(gmax, float(num0[N_COMMITTED_GAUGE]) + float(num0[N_PENDING_GAUGE])) / gmax)
+    bg = _boost_gauge(sim, num0)
     ex = 1 if int(flg0[F_INSTANT_ACCEL_ACTIVE]) != 0 else 0
 
     _set_wp_scalar(rl.rl_section, 0, sec)
@@ -387,8 +376,7 @@ def _snap_warp_physics(sim: WarpSimState, tick: int, record_obstacles: bool) -> 
     i32_0 = sim.i32.numpy()[:, 0]
     num0 = sim.num.numpy()[:, 0]
     done_map = {0: "", 1: "finished", 2: "fell", 3: "stuck"}
-    gmax = max(float(sim.tuning.drift_max_gauge), 1.0)
-    bgauge = min(gmax, float(num0[N_COMMITTED_GAUGE]) + float(num0[N_PENDING_GAUGE])) / gmax
+    bgauge = _boost_gauge(sim, num0)
     sc_cnt = int(sim.tuning.speed_slot_count)
     out: dict[str, Any] = {
         "tick": tick,
@@ -607,8 +595,7 @@ def run_warp_scenario(sc: dict[str, Any], parity: str = "fast") -> dict[str, Any
             final_obs = (env.final_obs_t[0] if done != 0 else env.obs_t[0]).cpu().numpy().tolist()
             num0 = env.sim.num.numpy()[:, 0]
             i32_0 = env.sim.i32.numpy()[:, 0]
-            gmax = max(float(env.sim.tuning.drift_max_gauge), 1.0)
-            bgauge = min(gmax, float(num0[N_COMMITTED_GAUGE]) + float(num0[N_PENDING_GAUGE])) / gmax
+            bgauge = _boost_gauge(env.sim, num0)
             entry: dict[str, Any] = {
                 "step": i + 1,
                 "reward": float(tail[0]),

@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import warp as wp
 
-from .kernels_input_frame import _advance_reset_refill
+from .kernels_input_frame import _advance_reset_refill, _boost_seconds
 from .kernels_obstacles_rail import (
     RELEASE_PI,
     _apply_high_ang_inline,
@@ -47,6 +47,7 @@ from .kernels_obstacles_rail import (
     world_ray_query,
 )
 from .spatial import (
+    PHYSICS_OPTIONS,
     collect_ordered_obb_window,
     k_cross,
     k_dot,
@@ -145,6 +146,8 @@ from .state import (
     WarpSimState,
 )
 
+wp.set_module_options(PHYSICS_OPTIONS)
+
 PHYSICS_SUBSTEP = wp.constant(0.0020000000949949026)
 HALF_WHEELBASE = wp.constant(0.5)
 WHEEL_HEIGHT = wp.constant(0.5)
@@ -237,7 +240,7 @@ def s1a_timers_kernel(
             i32[I_PHYSICS_STATE, e] = 0
         i32[I_STATE_REM_MS, e] = rem_ms
         ps = i32[I_PHYSICS_STATE, e]
-        boost_time[e] = (float(rem_ms) * 0.001) if (ps >= 1 and ps <= 11) else 0.0
+        boost_time[e] = _boost_seconds(rem_ms) if (ps >= 1 and ps <= 11) else 0.0
 
     # 2. updateDriftLifecycleTimers(seconds)
     b50 = num[N_DRIFT_B50, e]
@@ -635,7 +638,9 @@ def s2_pre_collision_dynamics_kernel(
                 max_sr = (RELEASE_PI * tuning.max_steer_deg) / 180.0
                 sang = steer * max_sr
                 scon = wp.abs(((lfs / tuning.steer_constraint) * num[N_STEERING_EXP_SCALE, e]) * num[N_CATCHUP_STEER_SCALE, e])
-                sang = wp.exp(-scon) * sang
+                # steering-tires.ts rounds Math.exp (double) to float32 before
+                # multiplying. CUDA expf can differ by one ULP at this boundary.
+                sang = wp.float32(wp.exp(wp.float64(-scon))) * sang
                 senv = num[N_STEERING_ENVELOPE, e]
                 if in_fwd != 0.0 and (senv * sang) > 0.0 and wp.abs(senv) < wp.abs(sang):
                     sang = senv
@@ -1412,7 +1417,7 @@ def launch_substeps(state: WarpSimState, tick_ms: int = 16, stream=None) -> None
             dim=state.B,
             block_dim=64,
             inputs=[
-                4, state.tuning, has_obs, sc.strict_mode,
+                4, state.tuning, has_obs, sc.physics_ray_mode,
                 sc.mesh_all.id, sc.mesh_floor.id, sc.has_floor, sc.wp_floor_to_orig,
                 sc.wp_verts, sc.tri_normals, sc.tri_aux, sc.tri_surface_code, sc.tri_road_factor,
                 sc.tri_rail_id, sc.tri_road_cmd_kind, sc.tri_road_cmd_params,
@@ -1484,7 +1489,7 @@ def launch_substeps(state: WarpSimState, tick_ms: int = 16, stream=None) -> None
             dim=state.B,
             block_dim=64,
             inputs=[
-                4, state.tuning, has_obs, sc.strict_mode,
+                4, state.tuning, has_obs, sc.physics_ray_mode,
                 sc.mesh_all.id, sc.mesh_floor.id, sc.has_floor, sc.wp_floor_to_orig,
                 sc.wp_verts, sc.tri_normals, sc.tri_aux, sc.tri_surface_code, sc.tri_road_factor,
                 sc.tri_rail_id, sc.tri_road_cmd_kind, sc.tri_road_cmd_params,

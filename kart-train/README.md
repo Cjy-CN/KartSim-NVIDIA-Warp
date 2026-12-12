@@ -73,7 +73,7 @@
 - `--eval-backend {node,warp}`：定时 `EVAL` 刷圈与回放导出使用的后端，默认 `node`（使用原版 Node.js 引擎给出权威成绩与 `.ksv`）；设为 `warp` 时评测也走 GPU。
 - `--envs N`：并行环境数。在 Warp 后端下默认单进程 `512`（大吞吐推荐 `512` 或 `1024`）；在 Node 后端下沿用多进程 `--workers` × `--envs`（默认总计 `192`）。
 - `--graph-steps K`：Warp CUDA Graph 单段捕获步数，默认 `32`（每 32 个决策步打包一次 GPU 图执行）；设 `0` 关闭图捕获改走普通 CUDA stream（便于排查问题）。
-- `--warp-parity {fast,strict}`：Warp 几何查询模式，默认 `fast`（GPU LBVH 加速）；`strict` 使用逐网格全扫，用于极限几何对账。
+- `--warp-parity {fast,strict}` 控制传感器采样。默认 `fast` 用 GPU LBVH 探测地面，未命中时再查网格。`strict` 直接查网格。两种模式的车轮接触、车身运动和侧墙测距都采用与 Node 一致的网格查询顺序。
 
 ### 常用命令示例
 

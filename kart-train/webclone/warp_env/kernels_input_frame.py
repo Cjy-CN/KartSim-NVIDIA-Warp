@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import warp as wp
 
-from .spatial import k_dot
+from .spatial import PHYSICS_OPTIONS, k_dot
 from .state import (
     DONE_NONE,
     F_ACTIVE_DRIFT,
@@ -94,9 +94,19 @@ from .state import (
 )
 
 
+wp.set_module_options(PHYSICS_OPTIONS)
+
+
 # ---------------------------------------------------------------------------
 # Booster & Dual-Booster Helpers (mirrors client/src/driving/booster-state.ts)
 # ---------------------------------------------------------------------------
+
+@wp.func
+def _boost_seconds(milliseconds: int) -> float:
+    # Node multiplies integer milliseconds by 0.001 in double before the
+    # float32 readout. Dividing by exact 1000 avoids rounding 0.001 first.
+    return float(milliseconds) / 1000.0
+
 
 @wp.func
 def _count_nitro_slots(
@@ -208,7 +218,7 @@ def _start_normal_booster(
     i32[I_PHYSICS_STATE, e] = 4 if team_b != 0 else 3
     flg[F_DUAL_ACTIVE_LOCKED, e] = 0
     i32[I_STATE_REM_MS, e] = dur
-    boost_time[e] = float(dur) * 0.001
+    boost_time[e] = _boost_seconds(dur)
 
     if flg[F_RACE_MOTION_LOCKED, e] == 0:
         i32[I_RESULT_BOOST_CNT, e] = i32[I_RESULT_BOOST_CNT, e] + 1
@@ -324,7 +334,7 @@ def _start_race_booster(
         dur = 0
     i32[I_PHYSICS_STATE, e] = 1
     i32[I_STATE_REM_MS, e] = dur
-    boost_time[e] = float(dur) * 0.001
+    boost_time[e] = _boost_seconds(dur)
 
 
 @wp.func
@@ -625,7 +635,7 @@ def k0_frame_begin_kernel(
                 i32[I_PHYSICS_STATE, e] = 0
             i32[I_STATE_REM_MS, e] = rem_ms
             ps = i32[I_PHYSICS_STATE, e]
-            boost_time[e] = (float(rem_ms) * 0.001) if (ps >= 1 and ps <= 11) else 0.0
+            boost_time[e] = _boost_seconds(rem_ms) if (ps >= 1 and ps <= 11) else 0.0
         # 8 slices of 2ms refill
         n_slices = tick_ms // 2
         for _ in range(n_slices):

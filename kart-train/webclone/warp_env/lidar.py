@@ -17,11 +17,15 @@ import math
 import numpy as np
 import warp as wp
 
-from .spatial import WarpScene, query_static_ray, query_static_ray_strict
+from .spatial import (
+    PHYSICS_OPTIONS, WarpScene, query_static_ray, query_static_ray_fast, query_static_ray_strict,
+)
+
+wp.set_module_options(PHYSICS_OPTIONS)
 
 RAY_DEG = (-90.0, -60.0, -40.0, -25.0, -12.0, 0.0, 12.0, 25.0, 40.0, 60.0, 90.0)
-RAY_COS_NP = np.array([math.cos(d * math.pi / 180.0) for d in RAY_DEG], dtype=np.float32)
-RAY_SIN_NP = np.array([math.sin(d * math.pi / 180.0) for d in RAY_DEG], dtype=np.float32)
+RAY_COS_NP = np.array([math.cos(d * math.pi / 180.0) for d in RAY_DEG], dtype=np.float64)
+RAY_SIN_NP = np.array([math.sin(d * math.pi / 180.0) for d in RAY_DEG], dtype=np.float64)
 RAY_RANGE_NP = np.array([30.0 if abs(d) >= 60.0 else 80.0 for d in RAY_DEG], dtype=np.float32)
 RAY_STEPS_NP = np.array([2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0, 5.0, 6.0, 6.0, 8.0, 8.0, 8.0, 8.0, 8.0], dtype=np.float32)
 
@@ -82,6 +86,45 @@ def ground_probe_kernel(
         out_ground_y[e] = p[1]
 
 
+@wp.func
+def _floor_sample(
+    strict_mode: int,
+    mesh_all_id: wp.uint64,
+    mesh_floor_id: wp.uint64,
+    has_floor: int,
+    floor_to_orig: wp.array(dtype=int),
+    tri_verts: wp.array(dtype=wp.vec3),
+    tri_normals: wp.array(dtype=wp.vec3),
+    cell_x0: int,
+    cell_y0: int,
+    cell_w: int,
+    cell_h: int,
+    cell_offsets: wp.array(dtype=int),
+    cell_tris: wp.array(dtype=int),
+    cell_min_y: wp.array(dtype=float),
+    cell_max_y: wp.array(dtype=float),
+    x: wp.float64,
+    y: float,
+    z: wp.float64,
+) -> float:
+    # RayGrid rounds the offset *from a triangle vertex*, not the absolute
+    # sample position. Rounding world coordinates early creates phantom
+    # cliffs when an almost parallel ray follows a shared road edge.
+    down = wp.vec3(0.0, -7.0, 0.0)
+    if strict_mode == 0:
+        hit = query_static_ray_fast(
+            mesh_all_id, mesh_floor_id, has_floor, floor_to_orig,
+            wp.vec3(float(x), y, float(z)), down, 0,
+        )
+        if hit[0] <= 1.0:
+            return hit[0]
+    return query_static_ray_strict(
+        tri_verts, tri_normals, cell_x0, cell_y0, cell_w, cell_h,
+        cell_offsets, cell_tris, cell_min_y, cell_max_y,
+        wp.vec3d(x, wp.float64(y), z), down, 0,
+    )[0]
+
+
 @wp.kernel
 def ray_grid_lidar_kernel(
     strict_mode: int,
@@ -103,8 +146,8 @@ def ray_grid_lidar_kernel(
     fwd: wp.array(dtype=wp.vec3),
     right: wp.array(dtype=wp.vec3),
     ground_y: wp.array(dtype=float),
-    ray_cos: wp.array(dtype=float),
-    ray_sin: wp.array(dtype=float),
+    ray_cos: wp.array(dtype=wp.float64),
+    ray_sin: wp.array(dtype=wp.float64),
     ray_range_arr: wp.array(dtype=float),
     ray_steps: wp.array(dtype=float),
     mask: wp.array(dtype=int),
@@ -115,18 +158,18 @@ def ray_grid_lidar_kernel(
     if use_mask != 0 and mask[e] == 0:
         return
     p = pos[e]
-    fv = fwd[e]
-    rv = right[e]
+    fv = wp.vec3d(fwd[e])
+    rv = wp.vec3d(right[e])
 
     fh = wp.sqrt(fv[0] * fv[0] + fv[2] * fv[2])
-    if fh == 0.0:
-        fh = 1.0
+    if fh == wp.float64(0.0):
+        fh = wp.float64(1.0)
     fx = fv[0] / fh
     fz = fv[2] / fh
 
     rh = wp.sqrt(rv[0] * rv[0] + rv[2] * rv[2])
-    if rh == 0.0:
-        rh = 1.0
+    if rh == wp.float64(0.0):
+        rh = wp.float64(1.0)
     rx = rv[0] / rh
     rz = rv[2] / rh
 
@@ -136,41 +179,30 @@ def ray_grid_lidar_kernel(
     dz = fz * c + rz * s
     max_range = ray_range_arr[k]
 
-    x = p[0]
-    z = p[2]
+    x = wp.float64(p[0])
+    z = wp.float64(p[2])
     y = ground_y[e]
     dist = float(0.0)
     hit = max_range
     drop = float(0.0)
-    down7 = wp.vec3(0.0, -7.0, 0.0)
 
     for si in range(N_RAY_STEPS):
         if dist >= max_range:
             break
         step = ray_steps[si]
-        nx = x + dx * step
-        nz = z + dz * step
-        f_res = query_static_ray(
+        nx = x + dx * wp.float64(step)
+        nz = z + dz * wp.float64(step)
+        f = _floor_sample(
             strict_mode, mesh_all_id, mesh_floor_id, has_floor, floor_to_orig,
             tri_verts, tri_normals, cell_x0, cell_y0, cell_w, cell_h,
-            cell_offsets, cell_tris, cell_min_y, cell_max_y,
-            wp.vec3(nx, y + 3.0, nz), down7, 0,
+            cell_offsets, cell_tris, cell_min_y, cell_max_y, nx, y + 3.0, nz,
         )
-        f = f_res[0]
-        if strict_mode == 0 and not (f <= 1.0):
-            f_res = query_static_ray_strict(
-                tri_verts, tri_normals, cell_x0, cell_y0, cell_w, cell_h,
-                cell_offsets, cell_tris, cell_min_y, cell_max_y,
-                wp.vec3(nx, y + 3.0, nz), down7, 0,
-            )
-            f = f_res[0]
         if not (f <= 1.0):
             # Road ended within this step: test horizontal wall first, else 3-step cliff bisection
-            w_res = query_static_ray(
-                strict_mode, mesh_all_id, mesh_floor_id, has_floor, floor_to_orig,
+            w_res = query_static_ray_strict(
                 tri_verts, tri_normals, cell_x0, cell_y0, cell_w, cell_h,
                 cell_offsets, cell_tris, cell_min_y, cell_max_y,
-                wp.vec3(x, y + 0.6, z), wp.vec3(nx - x, 0.0, nz - z), 1,
+                wp.vec3d(x, wp.float64(y + 0.6), z), wp.vec3(float(nx - x), 0.0, float(nz - z)), 1,
             )
             w = w_res[0]
             if w <= 1.0:
@@ -180,21 +212,12 @@ def ray_grid_lidar_kernel(
             hi = float(1.0)
             for _ in range(3):
                 mid = (lo + hi) * 0.5
-                pm = wp.vec3(x + dx * step * mid, y + 3.0, z + dz * step * mid)
-                p_res = query_static_ray(
+                offset = wp.float64(step * mid)
+                pf = _floor_sample(
                     strict_mode, mesh_all_id, mesh_floor_id, has_floor, floor_to_orig,
                     tri_verts, tri_normals, cell_x0, cell_y0, cell_w, cell_h,
-                    cell_offsets, cell_tris, cell_min_y, cell_max_y,
-                    pm, down7, 0,
+                    cell_offsets, cell_tris, cell_min_y, cell_max_y, x + dx * offset, y + 3.0, z + dz * offset,
                 )
-                pf = p_res[0]
-                if strict_mode == 0 and not (pf <= 1.0):
-                    p_res = query_static_ray_strict(
-                        tri_verts, tri_normals, cell_x0, cell_y0, cell_w, cell_h,
-                        cell_offsets, cell_tris, cell_min_y, cell_max_y,
-                        pm, down7, 0,
-                    )
-                    pf = p_res[0]
                 if pf <= 1.0:
                     lo = mid
                 else:
@@ -204,11 +227,10 @@ def ray_grid_lidar_kernel(
             break
 
         ny = y + 3.0 - 7.0 * f
-        w_res = query_static_ray(
-            strict_mode, mesh_all_id, mesh_floor_id, has_floor, floor_to_orig,
+        w_res = query_static_ray_strict(
             tri_verts, tri_normals, cell_x0, cell_y0, cell_w, cell_h,
             cell_offsets, cell_tris, cell_min_y, cell_max_y,
-            wp.vec3(x, y + 0.6, z), wp.vec3(nx - x, ny - y, nz - z), 1,
+            wp.vec3d(x, wp.float64(y + 0.6), z), wp.vec3(float(nx - x), ny - y, float(nz - z)), 1,
         )
         w = w_res[0]
         if w <= 1.0:
@@ -229,8 +251,8 @@ class WarpRayGridLidar:
     def __init__(self, scene: WarpScene):
         self.scene = scene
         dev = scene.device
-        self.ray_cos = wp.array(RAY_COS_NP, dtype=wp.float32, device=dev)
-        self.ray_sin = wp.array(RAY_SIN_NP, dtype=wp.float32, device=dev)
+        self.ray_cos = wp.array(RAY_COS_NP, dtype=wp.float64, device=dev)
+        self.ray_sin = wp.array(RAY_SIN_NP, dtype=wp.float64, device=dev)
         self.ray_range = wp.array(RAY_RANGE_NP, dtype=wp.float32, device=dev)
         self.ray_steps = wp.array(RAY_STEPS_NP, dtype=wp.float32, device=dev)
 

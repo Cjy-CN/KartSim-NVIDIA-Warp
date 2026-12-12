@@ -812,7 +812,7 @@ def main():
     ap.add_argument("--graph-steps", type=int, default=32,
                     help="decisions per CUDA Graph chunk when using --env-backend warp (0 = eager GPU stream)")
     ap.add_argument("--warp-parity", choices=("fast", "strict"), default="fast",
-                    help="Warp ray-query parity mode: fast (LBVH) or strict (4m CSR cell grid)")
+                    help="Warp sensors: fast (LBVH floor probes) or strict (grid). Both use grid-based wheel contact.")
     args = ap.parse_args()
     try:
         race_setting = race_options.normalize(args.mode, args.speed_version, args.speed_tier, args.kart_build, args.flying_pet)
